@@ -1,5 +1,7 @@
 #include "hlbl/provider.hpp"
 
+#include <mpi.h>
+
 #include <vector>
 
 namespace hlbl {
@@ -65,6 +67,9 @@ int RandomProvider::compute(const Vec4& gsx, DeviceBuffer<double>& dest) {
   std::vector<double> host(block_length(lattice_));
   fill_random_block(lattice_, seed, host.data());
   dest.copy_from_host(host.data(), host.size());
+  // ranks leave together, as after a solve, so the fill's skew is not timed
+  // in the calls that follow
+  MPI_Barrier(lattice_.cart_comm());
   return 0;
 }
 

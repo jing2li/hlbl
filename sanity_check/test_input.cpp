@@ -1,5 +1,5 @@
-// Checks the input file parser: globals, chains, 2p2 lines, defaults,
-// comments, required keys and every error case. Needs no GPU.
+// Checks the input file parser: globals, chains, 2p2 lines, the 4pt list keys,
+// defaults, comments, required keys and every error case. Needs no GPU.
 
 #include "hlbl/input.hpp"
 
@@ -199,6 +199,15 @@ int main() {
   HLBL_CHECK(fails("2p2 source=1,1,1,1 targets=(2,2,2,4)\nlattice = 4,4,4,4",
                    "test:1: 2p2 target (2,2,2,4) is outside the lattice (4,4,4,4)"));
   HLBL_CHECK(!fails("2p2 source=9,9,9,9 targets=(9,9,9,9)"));
+
+  // the sparse lists: optional absolute paths
+  {
+    Input const in = parse("sparse_4pt_sites = /abs/sites.txt\nsparse_2p2_sites = /abs/offsets.txt\n");
+    HLBL_CHECK(in.sparse_4pt_sites == "/abs/sites.txt" && in.sparse_2p2_sites == "/abs/offsets.txt");
+    HLBL_CHECK(parse("lattice = 4,4,4,4\n").sparse_4pt_sites.empty());
+  }
+  HLBL_CHECK(fails("sparse_4pt_sites = sites.txt", "test:1: sparse_4pt_sites must be an absolute path"));
+  HLBL_CHECK(fails("sparse_2p2_sites = offsets.txt", "test:1: sparse_2p2_sites must be an absolute path"));
 
   // the message names the file and the line
   HLBL_CHECK(fails("\n# comment\nchain start=0,0,0,0 dir=1,1,1,3 stride=4\n", "test:3:"));

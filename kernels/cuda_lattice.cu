@@ -83,6 +83,22 @@ __device__ inline Coord lexic2coord(size_t ind, Geom local_geom) {
     .z = (int)(ind % local_geom.LZ)
   };
 }
+/**
+ * Global coordinates of row i of a propagator block: from `sites` (4 per row,
+ * a sparse block), or from the local index i and the process coordinates.
+ */
+__device__ inline void global_site(int g[4], size_t i, const int* sites, Geom local_geom,
+                                   const int proc[4], const int local[4]) {
+  if (sites != nullptr) {
+    for (int k = 0; k < 4; ++k) g[k] = sites[4 * i + k];
+    return;
+  }
+  const Coord c = lexic2coord(i, local_geom);
+  g[0] = c.t + proc[0] * local[0];
+  g[1] = c.x + proc[1] * local[1];
+  g[2] = c.y + proc[2] * local[2];
+  g[3] = c.z + proc[3] * local[3];
+}
 
 /**
  * Given length-24 spin vector in, multiply by appropriate gamma matrix, writing
@@ -160,11 +176,11 @@ __device__ int coord_map_diff(int a, int b, int Li) {
 __global__ void ker_dzu_dzsu(
     double* _RESTR dzu, double* _RESTR dzsu, const double* _RESTR fwd_src, const double* _RESTR fwd_y,
     int iflavor, Coord g_proc_coords, Coord gsx,
-    Geom global_geom, Geom local_geom) {
+    Geom global_geom, Geom local_geom, const int* _RESTR sites, size_t n_rows) {
 
   // Coord origin = get_thread_origin(local_geom);
   int gsx_arr[4] = {gsx.t, gsx.x, gsx.y, gsx.z};
-  size_t VOLUME = local_geom.T * local_geom.LX * local_geom.LY * local_geom.LZ;
+  size_t VOLUME = n_rows;  // rows of the blocks: the local volume or the sparse rows
   int local_geom_arr[4] = {local_geom.T, local_geom.LX, local_geom.LY, local_geom.LZ};
   int global_geom_arr[4] = {global_geom.T, global_geom.LX, global_geom.LY, global_geom.LZ};
   int proc_coord_arr[4] = {g_proc_coords.t, g_proc_coords.x, g_proc_coords.y, g_proc_coords.z};
@@ -182,11 +198,8 @@ __global__ void ker_dzu_dzsu(
       double dzu_work[12 * 2] = { 0 };
       for (int iz = blockIdx.x * blockDim.x + threadIdx.x;
            iz < VOLUME; iz += blockDim.x * gridDim.x) {
-        const Coord coord = lexic2coord(iz, local_geom);
-        const int tt = coord.t;
-        const int xx = coord.x;
-        const int yy = coord.y;
-        const int zz = coord.z;
+        int coord_arr[4];  // global coordinates of row iz
+        global_site(coord_arr, iz, sites, local_geom, proc_coord_arr, local_geom_arr);
         const double* _u = &fwd_base[_GSI(iz)];
         double* _t_sigma = spinor_work_0;
         double* _t_rho = spinor_work_1;
@@ -194,10 +207,9 @@ __global__ void ker_dzu_dzsu(
         _fv_ti_eq_g5(_t_sigma);
         _fv_eq_gamma_ti_fv(_t_rho, rho, _u);
         _fv_ti_eq_g5(_t_rho);
-        int coord_arr[4] = {tt, xx, yy, zz};
-        int zrho = coord_arr[rho] + proc_coord_arr[rho] * local_geom_arr[rho] - gsx_arr[rho];
+        int zrho = coord_arr[rho] - gsx_arr[rho];
         zrho = (zrho + global_geom_arr[rho]) % global_geom_arr[rho];
-        int zsigma = coord_arr[sigma] + proc_coord_arr[sigma] * local_geom_arr[sigma] - gsx_arr[sigma];
+        int zsigma = coord_arr[sigma] - gsx_arr[sigma];
         zsigma = (zsigma + global_geom_arr[sigma]) % global_geom_arr[sigma];
         int factor_rho = coord_map_zerohalf(zrho, global_geom_arr[rho]);
         int factor_sigma = coord_map_zerohalf(zsigma, global_geom_arr[sigma]);
@@ -279,11 +291,11 @@ void ker_4pt_contraction(
     double* _RESTR kernel_sum, const double* _RESTR g_dzu, const double* _RESTR g_dzsu,
     const double* _RESTR fwd_src, const double* _RESTR fwd_y, int iflavor, Coord g_proc_coords,
     Coord gsx, Pair xunit, Coord yv, QED_kernel_temps kqed_t,
-    Geom global_geom, Geom local_geom) {
+    Geom global_geom, Geom local_geom, const int* _RESTR sites, size_t n_rows) {
 
   // Coord origin = get_thread_origin(local_geom);
   int gsx_arr[4] = {gsx.t, gsx.x, gsx.y, gsx.z};
-  size_t VOLUME = local_geom.T * local_geom.LX * local_geom.LY * local_geom.LZ;
+  size_t VOLUME = n_rows;  // rows of the blocks: the local volume or the sparse rows
   int local_geom_arr[4] = {local_geom.T, local_geom.LX, local_geom.LY, local_geom.LZ};
   int global_geom_arr[4] = {global_geom.T, global_geom.LX, global_geom.LY, global_geom.LZ};
   int proc_coord_arr[4] = {g_proc_coords.t, g_proc_coords.x, g_proc_coords.y, g_proc_coords.z};
@@ -304,16 +316,12 @@ void ker_4pt_contraction(
 
   for (int ix = blockIdx.x * blockDim.x + threadIdx.x;
        ix < VOLUME; ix += blockDim.x * gridDim.x) {
-    Coord coord = lexic2coord(ix, local_geom);
-    const int tt = coord.t;
-    const int xx = coord.x;
-    const int yy = coord.y;
-    const int zz = coord.z;
-    int coord_arr[4] = {tt, xx, yy, zz};
+    int coord_arr[4];  // global coordinates of row ix
+    global_site(coord_arr, ix, sites, local_geom, proc_coord_arr, local_geom_arr);
     int xv[4], xvzh[4], x_rel[4];
     #pragma unroll
     for (int rho = 0; rho < 4; ++rho) {
-      int xrho = coord_arr[rho] + proc_coord_arr[rho] * local_geom_arr[rho] - gsx_arr[rho];
+      int xrho = coord_arr[rho] - gsx_arr[rho];
       xrho = (xrho + global_geom_arr[rho]) % global_geom_arr[rho];
       x_rel[rho] = xrho;  // kept unmapped: needed for the minimum-image x - y below
       xv[rho] = coord_map(xrho, global_geom_arr[rho]);
@@ -792,14 +800,10 @@ void cu_g5_phi(double* spinor, size_t len) {
 void cu_dzu_dzsu(
     double* d_dzu, double* d_dzsu, const double* fwd_src, const double* fwd_y,
     int iflavor, Coord proc_coords, Coord gsx,
-    Geom global_geom, Geom local_geom) {
-  size_t T = local_geom.T;
-  size_t LX = local_geom.LX;
-  size_t LY = local_geom.LY;
-  size_t LZ = local_geom.LZ;
-  size_t VOLUME = T * LX * LY * LZ;
+    Geom global_geom, Geom local_geom, const int* sites, size_t n_rows) {
+  if (n_rows == 0) return;  // a grid of 0 blocks is a launch error
   size_t kernel_nthreads = CUDA_THREAD_DIM_1D;
-  size_t kernel_nblocks = (VOLUME + kernel_nthreads - 1) / kernel_nthreads;
+  size_t kernel_nblocks = (n_rows + kernel_nthreads - 1) / kernel_nthreads;
   // const size_t BS_TX = CUDA_THREAD_DIM_4D * CUDA_BLOCK_SIZE * CUDA_BLOCK_SIZE;
   // const size_t BS_Y = CUDA_THREAD_DIM_4D * CUDA_BLOCK_SIZE;
   // const size_t BS_Z = CUDA_THREAD_DIM_4D * CUDA_BLOCK_SIZE;
@@ -810,21 +814,17 @@ void cu_dzu_dzsu(
   // dim3 kernel_nthreads(CUDA_THREAD_DIM_4D, CUDA_THREAD_DIM_4D, CUDA_THREAD_DIM_4D);
   ker_dzu_dzsu<<<kernel_nblocks, kernel_nthreads>>>(
       d_dzu, d_dzsu, fwd_src, fwd_y, iflavor, proc_coords, gsx,
-      global_geom, local_geom);
+      global_geom, local_geom, sites, n_rows);
 }
 
 void cu_4pt_contraction(
     double* d_kernel_sum, const double* d_g_dzu, const double* d_g_dzsu,
     const double* fwd_src, const double* fwd_y, int iflavor, Coord proc_coords,
     Coord gsx, Pair xunit, Coord yv, QED_kernel_temps kqed_t,
-    Geom global_geom, Geom local_geom) {
-  size_t T = local_geom.T;
-  size_t LX = local_geom.LX;
-  size_t LY = local_geom.LY;
-  size_t LZ = local_geom.LZ;
-  size_t VOLUME = T * LX * LY * LZ;
+    Geom global_geom, Geom local_geom, const int* sites, size_t n_rows) {
+  if (n_rows == 0) return;  // a grid of 0 blocks is a launch error
   size_t kernel_nthreads = CUDA_THREAD_DIM_1D;
-  size_t kernel_nblocks = (VOLUME + kernel_nthreads - 1) / kernel_nthreads;
+  size_t kernel_nblocks = (n_rows + kernel_nthreads - 1) / kernel_nthreads;
   // const size_t BS_TX = CUDA_THREAD_DIM_4D * CUDA_BLOCK_SIZE * CUDA_BLOCK_SIZE;
   // const size_t BS_Y = CUDA_THREAD_DIM_4D * CUDA_BLOCK_SIZE;
   // const size_t BS_Z = CUDA_THREAD_DIM_4D * CUDA_BLOCK_SIZE;
@@ -835,7 +835,7 @@ void cu_4pt_contraction(
   // dim3 kernel_nthreads(CUDA_THREAD_DIM_4D, CUDA_THREAD_DIM_4D, CUDA_THREAD_DIM_4D);
   ker_4pt_contraction<<<kernel_nblocks, kernel_nthreads>>>(
       d_kernel_sum, d_g_dzu, d_g_dzsu, fwd_src, fwd_y, iflavor, proc_coords,
-      gsx, xunit, yv, kqed_t, global_geom, local_geom);
+      gsx, xunit, yv, kqed_t, global_geom, local_geom, sites, n_rows);
 }
 
 void cu_2p2_pieces(

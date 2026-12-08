@@ -60,9 +60,9 @@ memory and run time.
 bin/            hlbl_hypercube
 include/hlbl/   headers
 src/            sources
-kernels/        GPU kernels from cvc (kernels/VENDORED.md)
+kernels/        GPU kernels from cvc (kernels/VENDORED.md); sparse_kernels.cu is hlbl's
 sanity_check/   tests and check_pair
-scripts/        Python reference, build, input generator, Slurm script
+scripts/        Python reference, build, input generator, mock site lists, Slurm script
 ```
 
 `hlbl_core` needs CUDA, MPI, KQED and HDF5; `hlbl_solver` adds tmLQCD/QUDA.
@@ -89,8 +89,12 @@ Run `scripts/do_cmake.sh`. It configures and builds in `build/`.
 ## Tests
 
 ```bash
-ctest --test-dir build --output-on-failure
+sbatch -A <account> -p debug --output=ctest.%j.out scripts/slurm/ctest.sbatch
 ```
+
+The job runs every case on one GPU node; `test_sparse_mpi` starts its own
+`srun -n 4` in that allocation. Outside an allocation, run
+`ctest --test-dir build -LE mpi --output-on-failure` on a node with a GPU.
 
 | test | checks |
 |---|---|
@@ -98,11 +102,14 @@ ctest --test-dir build --output-on-failure
 | `compare_schedule` | C++ schedules (printed by the test program `schedule_dump`) = Python reference, also for multi-chain files (counts, totals, overlaps), the 2+2 plan and warnings, and bad-file errors |
 | `test_input` | input parser: required keys, comments, `2p2` lines, every error |
 | `test_gamma`, `test_lattice` | gamma algebra; site indexing and ownership |
-| `test_contract_random` | contraction and 2+2 pieces on random fields: finite, match stored values; index structure of P1 and P234 |
-| `test_driver_random` | schedule loop on random fields: pair count, cache peak, device vs host cache, two chains vs independent runs, 2+2 at first solves vs direct calls, HDF5 content |
+| `test_contract_random` | contraction and 2+2 pieces on random fields: finite, match stored values; index structure of P1 and P234; sparse blocks of a 4pt list = full blocks zero outside it; 2+2 lists (all sites, weights, complements) |
+| `test_driver_random` | schedule loop on random fields: pair count, cache peak, device vs host cache, two chains vs independent runs, 2+2 at first solves vs direct calls, HDF5 content, runs with a 4pt list and with a 2+2 list |
 | `hypercube_random_fields` | whole program on `sanity_check/one_chain.input` (80 pairs) |
 | `hypercube_random_fields_multi` | whole program on `sanity_check/multi_chain.input` (2 chains, 225 pairs, 2+2 at 3 sources) |
 | `hypercube_dummy_run` | `--dummy-run` on the same file, with one 2+2 |
+| `test_sparse` | 4pt and 2+2 site lists: reader and its errors, offsets, broadcast, own sites per process grid, the redistribution plan of 2+2 lists on simulated grids; the mock lists |
+| `hypercube_random_fields_sparse`, `hypercube_dummy_run_sparse` | whole program and `--dummy-run` on `multi_chain.input` with mock 4pt and 2+2 lists (`mock_sparse_sites`, about 1 in 16) |
+| `test_sparse_mpi` (label `mpi`, 4 ranks) | 4pt list and 2+2 lists on 4 GPUs: sparse = masked full, rows moved between ranks, weighted list = one rank alone |
 
 `test_contract_random`, `test_driver_random` and `hypercube_*` need one GPU.
 `check_pair` (not in ctest) solves two real point sources and contracts their
@@ -138,8 +145,8 @@ once.
 A production run checks only its input. Before submitting:
 
 - `scripts/hlbl_mII_hypercube_schedule.py --in hlbl.input` (no GPU):
-  schedules, overlaps, memory per rank on the file's process grid, cost. Ends
-  with a PRECHECK block; exit status 1 on errors.
+  schedules, overlaps, memory per rank and run time on the file's process grid
+  and per node count. Ends with a PRECHECK block; exit status 1 on errors.
 - `--dummy-run` (on the job's resources): the full setup (gauge field, QUDA
   multigrid, QED kernel), every check, the memory estimate on the worst rank,
   then the memory peak for real: cache filled, one position solved (24
@@ -151,8 +158,7 @@ A production run checks only its input. Before submitting:
   the same build, node count and path starts tuned.
 
 ```bash
-python3.11 scripts/hlbl_mII_hypercube_schedule.py --in hlbl.input \
-    --t-invert 40.6 --t-kernel-sum 2.8 --t-setup 275       # no GPU
+python3.11 scripts/hlbl_mII_hypercube_schedule.py --in hlbl.input   # no GPU
 srun build/hlbl_hypercube --in hlbl.input --dummy-run --tune  # in the job's allocation
 ```
 
@@ -183,6 +189,8 @@ chain start=0,16,0,0  dir=1,1,1,1   stride=6
 | `random_fields` (optional) | `yes`: random numbers instead of solves |
 | `chain` | `start=t,x,y,z dir=±1,±1,±1,±1 stride=n [steps=K]`: first source, step direction, every pair at \|y\| = 2n, windows 0..K (default `auto`: as many as fit before sources wrap) |
 | `2p2` (optional) | `source=t,x,y,z targets=(t,x,y,z),(t,x,y,z),...`: the 2+2 pieces of `source` for every target, at its first solve (see 2+2). One line per source; sites in [0, L) |
+| `sparse_4pt_sites` (optional) | the 4pt list, an absolute path: distinct sites, any number of them (see 4pt list) |
+| `sparse_2p2_sites` (optional) | the 2+2 list, an absolute path: weighted offsets from the source, shared by all `2p2` lines (see 2+2) |
 
 `scripts/input/hlbl.input.example` is a commented template.
 
@@ -217,9 +225,39 @@ second 2+2. The source must be solved by a chain; targets need no propagator.
 source and about 2+2 sources that no chain solves (no 2+2 for them); the first
 10 of each are listed. A run prints how many 2+2 sources the chains solve.
 
+With `sparse_2p2_sites`, P234 of every source w is a weighted sum over the
+sites w + d of the listed offsets d. P1 stays the full sum.
+- The file has one offset `dt dx dy dz weight` per line, any number of them,
+  each component in [−L, L), distinct mod L.
+- Π at the listed sites is spread evenly over the ranks (`MPI_Alltoallv` on
+  device memory) before the QED kernels.
+- `scripts/mock_sparse_sites.py ... --f2 F` writes a test list: V/F offsets in
+  a box around 0, with weights 1/(1 + |d|²).
+
+### 4pt list
+
+With `sparse_4pt_sites`, the propagators keep only the listed sites once
+solved, and the kernel sum (z-sum and x-sum) runs over them: a raw sum over
+the list.
+- The file has one site `t x y z` per line (blanks or commas, `#` comments):
+  distinct global sites in [0, L), any number of them. For example, each site
+  kept with probability 1/32.
+- No count is given in the input: each rank's cache entries are sized from
+  the number of sites it owns.
+- Each rank keeps its own sites, with no communication. A uniform list gives
+  every rank about the same number of them; the rank with the most sets the
+  memory.
+- The solve target stays a full block, from which the 2+2 is computed and the
+  listed sites are copied into the cache.
+- `scripts/mock_sparse_sites.py --in FILE --out-dir DIR --f4 F` writes a test
+  list, each site kept with probability 1/F, and a copy of the input with the
+  key.
+
 ### Memory
 
 One source position is 4608 B per local site (2 flavours × 12 × 24 doubles).
+With a 4pt list it is 4608 B per site of the list on the rank, plus one full
+position per rank as the solve target.
 The cache holds at most 16, for every direction. 128×64³ on 8 nodes (32 GPUs,
 1,048,576 local sites):
 
@@ -233,16 +271,23 @@ Measured before `b677727` (kernel stack then 10.4 GiB): 83 GiB host (Slurm
 `MaxRSS`), 36–38 GiB per GPU (`nvidia-smi`). On 4 nodes a position is 9 GiB
 and 16 do not fit in host memory.
 
-The kernel stack: the 4-point kernel uses 27,112 B of stack per thread (STACK
+The kernel stack: the 4-point kernel uses 27,096 B of stack per thread (STACK
 of `ker_4pt_contraction` in `cuobjdump --dump-resource-usage
 build/hlbl_hypercube`; 41,280 B before `b677727`), the 2+2 kernels
 (`kernel_p20`, `p21`, `p3`, `p4`) up to 17,448 B. The CUDA driver reserves
 the largest stack of the kernels launched for every thread slot (132 SMs ×
 2048), so 2+2 adds none: 6.8 GiB per GPU (6.64 GiB measured by `--dummy-run`).
 With 2+2 the GPU also holds the buffers of `compute_2p2_gpu`: Π, 128 B per
-local site (0.13 GiB at 32⁴), and P1, P234. The Python script tabulates memory
-per node count from these numbers (`--kernel-stack-bytes`,
-`--kernel-stack-bytes-2p2`, `--solver-gb`, `--solver-host-gb`, ...).
+local site (0.13 GiB at 32⁴), and P1, P234. With a 2+2 list it also holds that
+list's Π rows: 140 B per own listed site (at most the local volume) and 144 B
+per site of an even share. The Python script tabulates memory
+per node count from these numbers, with QUDA's device memory and the solver's
+host memory measured by `time_invert` at 1–64 nodes (82.8 and 72.9 GiB per rank
+at 1 node; `--kernel-stack-bytes`, `--kernel-stack-bytes-2p2`, `--solver-gb`,
+`--solver-host-gb`, ...). With
+`sparse_4pt_sites` it reads the list. For each process grid it prints the
+fewest and the most list sites per rank, and judges the fit by the rank with
+the most (`--sparsen F` assumes V/F sites spread evenly).
 
 ### Run time
 
@@ -250,18 +295,25 @@ per node count from these numbers (`--kernel-stack-bytes`,
 time = setup + invert-y × n_propagators + kernel_sum × 2 × n_pairs + 2p2 × n_2p2
 ```
 
-At 8 nodes on 128×64³: setup ≈ 275 s (gauge read and multigrid, once per
-job), invert-y ≈ 40.6 s (24 solves of one position), kernel_sum ≈ 2.8 s per
-flavour. K = 1 (31 propagators, 80 pairs) took about 2000 s. Each further
-window adds 15 × 40.6 s + 65 × 5.7 s ≈ 980 s, or 2.2 node-hours.
+The Python script takes these times from measurements on 128×64³ with 4 ranks
+per node, and prints them for each node count:
+- setup (once per job) and invert-y (24 solves of one position): `time_invert`
+  at 1–64 nodes (`~/cvc_timing/cB/strong-invert`); 953 s and 102 s at 1 node,
+  246 s and 30.3 s at 8.
+- kernel_sum × 2 (one pair): sparse runs at 1–16 nodes, F = 16…1024
+  (`~/cvc_timing/sparsen`). It depends only on the 4pt list sites per rank:
+  2.16 s at 524,288, 0.12 s at 32,768, about 0.033 s below 4,000. Without a
+  list a rank's sites are its local volume.
+- 2p2 (one source, 16 targets): the same runs; it grows with the 2+2 list
+  entries per rank, above a floor set by the local volume (0.8 s at 1 node,
+  0.1 s at 16).
 
-2+2: about 52 s per source with 16 targets (cvc `time_2p2` at 8 nodes,
-`~/cvc_timing/cB/strong-2p2`), so a 2+2 at every new source adds about 780 s
-per window. Its P2/P3/P4 kernels run one block per target and geometry, at
-one block per SM, so on a GH200 (132 SMs) up to 33 targets should cost about
-the same as 16 (not measured). `--t-2p2` of the Python script takes this time.
-With P4, `compute_2p2_gpu` takes 4.6 s for 16 targets at 262,144 local sites
-on one GH200 (cvc's `cu_2p2_pieces`: 2.2 s).
+Outside the measurements it prints "no data"; `--t-setup`, `--t-invert`,
+`--t-kernel-sum` and `--t-2p2` give the times by hand. The 2+2's P2/P3/P4
+kernels run one block per target and geometry, at one block per SM, so on a
+GH200 (132 SMs) up to 33 targets should cost about the same as 16 (not
+measured). Without a 2+2 list, `compute_2p2_gpu` takes 4.6 s for 16 targets at
+262,144 local sites on one GH200.
 
 ### Output
 
@@ -350,11 +402,13 @@ production job.
 - 2+2 pieces: `compute_2p2_gpu` at the first solve of each `2p2` source,
   tested on random fields; it agrees with cvc's `ker_2p2_pieces` (vendored,
   `kernels/VENDORED.md`) to 10⁻¹⁴ on 1 and 4 ranks.
+- Sparse lists (4pt list: sparse propagator cache; 2+2 list): tested on random
+  fields on 1 and 4 ranks against masked or full results. A `--dummy-run` on 4
+  nodes with mock lists (1 in 16) fits with 18.6 GiB per GPU; one pair takes
+  0.47 s. Without the 4pt list, 16 positions do not fit on 4 nodes.
 - **Not done:** comparing the kernel sums and the 2+2 pieces with cvc's
   `hlbl_mII_invert_contract`. Correctness against production is still open.
 
 ## Possible extensions
 
-- Keep each cached propagator on a random subset of sites (needs kernels that
-  loop over a site list, and a check of the statistical error).
 - Share propagators between overlapping chains; restart inside a window.

@@ -50,6 +50,11 @@ struct Input {
   bool random_fields = false;      // optional; random numbers instead of solves
   double muon_mass = 0;            // MeV
   double lattice_spacing = 0;      // fm
+  // optional, absolute paths (README_sparse.md): the 4pt list (cached
+  // propagators keep only its sites) and the 2+2 list (offsets from the
+  // source, shared by all 2p2 lines)
+  std::string sparse_4pt_sites;
+  std::string sparse_2p2_sites;
 };
 
 // Throws std::runtime_error, naming `name` and the line number, on a bad file.

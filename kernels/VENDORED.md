@@ -52,15 +52,19 @@ Both kernel files evaluate a single QED kernel, LΛ with Λ = 0.4
 | 2026-11-19 | (uncommitted) | `cuda_lattice.h` | `CUDA_N_QED_GEOM` 3 → 5. |
 | 2026-11-19 | (uncommitted) | `hlbl_kernels/kernels.cu` | `kernel_p4`: P4_0 and P4_1 as in `ker_2p2_pieces`; `kernel_n_geom` 5, an `#error` unless `kernel_n`, `kernel_n_geom` match `cuda_lattice.h`; `MPI_Waitall` of all five requests. Removed unused code: `kernel_4pt`, `compute_4pt_gpu`, `record_*_cuda`, `call_KQED`, `test_KQED_on_gpu`, `kqed_set_zero`, `union array`, `idx_comb_d`, `site_map_zerohalf` and commented-out lines. P23 renamed P234. |
 | 2026-11-19 | (uncommitted) | `hlbl_kernels/kernels.cuh` | Declarations of the removed functions dropped; P234. |
+| 2026-12-04 | (uncommitted) | `cuda_lattice.cu` | `ker_dzu_dzsu`, `ker_4pt_contraction` and their launchers take `(sites, n_rows)`: the sums run over the n_rows rows of the blocks, with the global coordinates of row i from `sites` (sparse blocks of hlbl's 4pt list) or, with `sites` null, from the local index (`global_site()`). The launchers launch nothing for n_rows = 0. Full blocks (null, local volume) give the same arithmetic as before. |
+| 2026-12-04 | (uncommitted) | `cuda_lattice.h` | The new parameters of `cu_dzu_dzsu` and `cu_4pt_contraction`. |
+| 2026-12-04 | (uncommitted) | `hlbl_kernels/kernels.cu` | `compute_2p2_gpu` split: `compute_pi_gpu` launches `kernel_pi` into a Π buffer the caller owns. `compute_2p2_gpu` takes that Π (for `kernel_p1`) and the n_x rows `pix_d` that `kernel_p20`/`p21`/`p3`/`p4` sum over, with `xsites_d` holding the global coordinates of each row (a sparse Π of an hlbl 2+2 list), or null with the local index. `site_x()` replaces the four copies of the x − w expression. Full path (`pix_d` = Π, null, local volume): the same arithmetic as before. |
+| 2026-12-04 | (uncommitted) | `hlbl_kernels/kernels.cuh` | `compute_pi_gpu`; the new `compute_2p2_gpu` parameters. |
 
 sha256 now:
 
 | file | sha256 |
 |---|---|
-| `cuda_lattice.cu` | `1d90760f70441b2250a135f1f1847e01cb8231cd2cdf2ef1da3d5b4c391d769f` |
-| `cuda_lattice.h` | `a1784c14b948c11522e419459b6767b59d2874016d2d345d3593c34eae4ca308` |
-| `hlbl_kernels/kernels.cu` | `4a5750b4497c4474708517665d889d16c90037bbb84cd50d8fd83120039cb991` |
-| `hlbl_kernels/kernels.cuh` | `94c3a430db23a6bdedf291ff8616165ddc4e169304a06be51292772168ca98db` |
+| `cuda_lattice.cu` | `7a86f04c301d6c33805e9cb8ae525c0f26d1abeda4ea4015a1ce2397476f9fb4` |
+| `cuda_lattice.h` | `5fba213f55cd89121f5243ce4ad7fb4ad054aca32e48afff360e537a0482877c` |
+| `hlbl_kernels/kernels.cu` | `39e97d5274acbb9b85db31d688a99e07cbdb7c3bada83d4881625ac7dbc2e6bf` |
+| `hlbl_kernels/kernels.cuh` | `fdc05dab154afb44d28ab1babeba134f16aaa48e856b181e6ca74aa9f19f3546` |
 
 The other files are as copied.
 

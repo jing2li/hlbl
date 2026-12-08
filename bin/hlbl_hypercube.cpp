@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -37,6 +38,7 @@
 #include "hlbl/provider.hpp"
 #include "hlbl/schedule.hpp"
 #include "hlbl/solver.hpp"
+#include "hlbl/sparse.hpp"
 
 namespace {
 
@@ -44,6 +46,8 @@ struct Options {
   hlbl::Input input;        // from --in
   bool dummy_run = false;
   bool tune = false;        // with --dummy-run
+  std::optional<hlbl::SiteList> sites_4pt;  // the input's 4pt list, if any
+  std::optional<hlbl::SiteList> sites_2p2;  // its 2+2 list (offsets), if any
 };
 
 Options parse_args(int argc, char** argv) {
@@ -72,6 +76,14 @@ Options parse_args(int argc, char** argv) {
   hlbl::check_required(o.input, path);
   if (o.tune && o.input.random_fields) {
     throw std::runtime_error("--tune needs the solver, not random fields");
+  }
+  if (!o.input.sparse_4pt_sites.empty()) {
+    o.sites_4pt = hlbl::bcast_site_list(o.input.sparse_4pt_sites, *o.input.lattice,
+                                        /*offsets=*/false, MPI_COMM_WORLD);
+  }
+  if (!o.input.sparse_2p2_sites.empty()) {
+    o.sites_2p2 = hlbl::bcast_site_list(o.input.sparse_2p2_sites, *o.input.lattice,
+                                        /*offsets=*/true, MPI_COMM_WORLD);
   }
   return o;
 }
@@ -177,6 +189,8 @@ void run(const Options& o, const hlbl::Lattice& lattice, int nconf,
     MPI_Abort(MPI_COMM_WORLD, 1);
   }
   hlbl::Contractor contractor(lattice, kqed_t);
+  if (o.sites_4pt) contractor.set_sparse_4pt(*o.sites_4pt);
+  if (o.sites_2p2) contractor.set_sparse_2p2(o.sites_2p2->site.size());
   double const xunit = hlbl::xunit(in.muon_mass, in.lattice_spacing);
 
   std::unique_ptr<hlbl::ResultWriter> writer;
@@ -199,6 +213,7 @@ void run(const Options& o, const hlbl::Lattice& lattice, int nconf,
   ro.residency = residency(in);
   ro.xunit = xunit;
   ro.sources_2p2 = in.sources_2p2;
+  ro.sites_2p2 = o.sites_2p2 ? &*o.sites_2p2 : nullptr;
   hlbl::RunStats stats;
   double const t0 = MPI_Wtime();
   auto results = hlbl::run_chains(lattice, plan.schedules, ro, provider,
@@ -294,12 +309,21 @@ int dummy_run(const Options& o, const hlbl::Lattice& lattice,
   if (initialise(&kqed_t) != 0) throw std::runtime_error("KQED initialise failed");
   {
     hlbl::Contractor contractor(lattice, kqed_t);
+    std::size_t rows_4pt = 0;  // the most sites of the 4pt list on any rank
+    if (o.sites_4pt) {
+      contractor.set_sparse_4pt(*o.sites_4pt);
+      auto const rows = hlbl::rows_per_rank(*o.sites_4pt, lattice.procs(), lattice.local());
+      rows_4pt = static_cast<std::size_t>(*std::max_element(rows.begin(), rows.end()));
+    }
 
     // ---- memory estimate, after the contraction kernels took their stack
     bool const with_2p2 = plan.max_targets_2p2 > 0;
     unsigned long long reserved = contractor.reserve_kernel_memory(with_2p2);
     auto const mem = hlbl::estimate_memory(lattice, peak_positions, residency(in),
-                                           plan.max_targets_2p2);
+                                           plan.max_targets_2p2, rows_4pt,
+                                           o.sites_2p2 ? o.sites_2p2->site.size() : 0);
+    // after the estimate, which counts its buffers
+    if (o.sites_2p2) contractor.set_sparse_2p2(o.sites_2p2->site.size());
     unsigned long long device_free = mem.device_available;
     unsigned long long host_free = mem.host_available;
     MPI_Allreduce(MPI_IN_PLACE, &reserved, 1, MPI_UNSIGNED_LONG_LONG, MPI_MAX, comm);
@@ -335,9 +359,11 @@ int dummy_run(const Options& o, const hlbl::Lattice& lattice,
         filler.push_back(hlbl::Vec4{-1, -1, -1, -1 - i});
         pending[filler.back()] = 1;
       }
-      hlbl::PropagatorCache cache(residency(in), hlbl::block_length(lattice), pending);
+      hlbl::PropagatorCache cache(residency(in), contractor.block_length(), pending);
+      hlbl::DeviceBuffer<double> full;  // the solve target with a 4pt list
       int allocated = 1;
       try {
+        if (o.sites_4pt) full = hlbl::DeviceBuffer<double>(hlbl::block_length(lattice));
         for (const hlbl::Vec4& key : filler) {
           cache.begin_insert(key).zero();
           cache.end_insert(key);
@@ -354,7 +380,8 @@ int dummy_run(const Options& o, const hlbl::Lattice& lattice,
       } else {
         double t0 = MPI_Wtime();
         hlbl::DeviceBuffer<double>& dest = cache.begin_insert(site);
-        int const iterations = provider.compute(site, dest);
+        hlbl::DeviceBuffer<double>& target = o.sites_4pt ? full : dest;
+        int const iterations = provider.compute(site, target);
         double const t_solve = MPI_Wtime() - t0;
         // as in a run: the 2+2 of the largest target list, before the block
         // is stored
@@ -364,10 +391,14 @@ int dummy_run(const Options& o, const hlbl::Lattice& lattice,
               in.sources_2p2.begin(), in.sources_2p2.end(),
               [](const auto& a, const auto& b) { return a.targets.size() < b.targets.size(); });
           t0 = MPI_Wtime();
-          contractor.pieces_2p2(dest.get(), site, largest->targets,
-                                hlbl::xunit(in.muon_mass, in.lattice_spacing));
+          hlbl::SiteList sites;  // the 2+2 list of `site`
+          if (o.sites_2p2) sites = hlbl::shift_list(*o.sites_2p2, site, global);
+          contractor.pieces_2p2(target.get(), site, largest->targets,
+                                hlbl::xunit(in.muon_mass, in.lattice_spacing),
+                                o.sites_2p2 ? &sites : nullptr);
           t_2p2 = MPI_Wtime() - t0;
         }
+        if (o.sites_4pt) contractor.sparsen(full.get(), dest.get());
         cache.end_insert(site);
         hlbl::Vec4 const n = {plan.chains[0].stride, plan.chains[0].stride,
                               plan.chains[0].stride, plan.chains[0].stride};
@@ -422,6 +453,15 @@ int main(int argc, char** argv) {
   int status = 0;
   try {
     if (o.input.random_fields) {
+      // one GPU per rank, by node-local rank, as QUDA picks it in a solver run
+      MPI_Comm node = MPI_COMM_NULL;
+      MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &node);
+      int local_rank = 0, devices = 0;
+      MPI_Comm_rank(node, &local_rank);
+      MPI_Comm_free(&node);
+      hlbl::check_cuda(cudaGetDeviceCount(&devices), "cudaGetDeviceCount");
+      hlbl::check_cuda(cudaSetDevice(local_rank % devices), "cudaSetDevice");
+
       hlbl::Vec4 const& global = *o.input.lattice;
       hlbl::Vec4 const& procs = *o.input.procs;
       hlbl::Vec4 local;

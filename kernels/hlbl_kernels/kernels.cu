@@ -238,6 +238,26 @@ __device__ static void KQED_LX(int const ikernel, const double xm[4], const doub
     QED_Mkernel_L2( 0.4, xm, ym, kqed_t, kerv );
 }
 
+// x - w in [0, L) of row i of Pi: from xsites (4 global coordinates per row, a
+// sparse Pi), or from the local index i and the process coordinates.
+__device__ inline static void site_x(int x[4], int i, const int *xsites, const int gsw[4],
+    const int g_proc_coords[4], unsigned const T, unsigned const LX, unsigned const LY, unsigned const LZ,
+    unsigned const T_global, unsigned const LX_global, unsigned const LY_global, unsigned const LZ_global) {
+    if (xsites != nullptr) {
+        int const *g = xsites + 4 * i;
+        x[0] = (g[0] - gsw[0] + static_cast<int>(T_global)) % static_cast<int>(T_global);
+        x[1] = (g[1] - gsw[1] + static_cast<int>(LX_global)) % static_cast<int>(LX_global);
+        x[2] = (g[2] - gsw[2] + static_cast<int>(LY_global)) % static_cast<int>(LY_global);
+        x[3] = (g[3] - gsw[3] + static_cast<int>(LZ_global)) % static_cast<int>(LZ_global);
+        return;
+    }
+    int const ix = i;
+    x[0] = (ix / (static_cast<int>(LX) * static_cast<int>(LY) * static_cast<int>(LZ)) - gsw[0] + g_proc_coords[0] * static_cast<int>(T) + static_cast<int>(T_global)) % static_cast<int>(T_global);
+    x[1] = (ix / (static_cast<int>(LY) * static_cast<int>(LZ)) % static_cast<int>(LX) - gsw[1] + g_proc_coords[1] * static_cast<int>(LX) + static_cast<int>(LX_global)) % static_cast<int>(LX_global);
+    x[2] = ((ix / static_cast<int>(LZ)) % static_cast<int>(LY) - gsw[2]  + g_proc_coords[2] * static_cast<int>(LY) + static_cast<int>(LY_global)) % static_cast<int>(LY_global);
+    x[3] = (ix % static_cast<int>(LZ) - gsw[3] + g_proc_coords[3] * static_cast<int>(LZ) + static_cast<int>(LZ_global)) % static_cast<int>(LZ_global);
+}
+
 __global__ void kernel_pi(double* fwd_y, double * Pi, int iflavor, unsigned const VOLUME){
     __shared__ double u[12 * 24];
     __shared__ double d[12 * 24];
@@ -371,8 +391,8 @@ __device__ inline static double blockReduceSum(double val) {
     return val;
 }
 
-__global__ void kernel_p20(double *pi, double *P234, int n_y, const int gsw[4], const int *gycoords, const double xunit[2],
-QED_kernel_temps kqed_t, unsigned const VOLUME, const int g_proc_coords[4], unsigned const T, unsigned const LX, unsigned const LY, unsigned const LZ, 
+__global__ void kernel_p20(double *pi, const int *xsites, double *P234, int n_y, const int gsw[4], const int *gycoords, const double xunit[2],
+QED_kernel_temps kqed_t, unsigned const n_x, const int g_proc_coords[4], unsigned const T, unsigned const LX, unsigned const LY, unsigned const LZ, 
 unsigned const T_global, unsigned const LX_global, unsigned const LY_global, unsigned const LZ_global){
 
     for ( int yi = blockIdx.x; yi < n_y; yi+=gridDim.x){
@@ -395,17 +415,14 @@ unsigned const T_global, unsigned const LX_global, unsigned const LY_global, uns
 
         double local_p2_0[64]={0};
         
-        for (int ix = threadIdx.x; ix<VOLUME; ix +=blockDim.x){
+        for (int ix = threadIdx.x; ix<n_x; ix +=blockDim.x){  // rows of pi
             const double pix[16] = {pi[ix*16 +0], pi[ix*16 +1], pi[ix*16 +2], pi[ix*16 +3],
                             pi[ix*16 +4], pi[ix*16 +5], pi[ix*16 +6], pi[ix*16 +7],
                             pi[ix*16 +8], pi[ix*16 +9], pi[ix*16 +10],pi[ix*16 +11],
                             pi[ix*16 +12],pi[ix*16 +13],pi[ix*16 +14],pi[ix*16 +15]};
 
-            int const x[4] = {
-            (ix / (static_cast<int>(LX) * static_cast<int>(LY) * static_cast<int>(LZ)) - gsw[0] + g_proc_coords[0] * static_cast<int>(T) + static_cast<int>(T_global)) % static_cast<int>(T_global),
-            (ix / (static_cast<int>(LY) * static_cast<int>(LZ)) % static_cast<int>(LX) - gsw[1] + g_proc_coords[1] * static_cast<int>(LX) + static_cast<int>(LX_global)) % static_cast<int>(LX_global),
-            ((ix / static_cast<int>(LZ)) % static_cast<int>(LY) - gsw[2]  + g_proc_coords[2] * static_cast<int>(LY) + static_cast<int>(LY_global)) % static_cast<int>(LY_global),
-            (ix % static_cast<int>(LZ) - gsw[3] + g_proc_coords[3] * static_cast<int>(LZ) + static_cast<int>(LZ_global)) % static_cast<int>(LZ_global)};
+            int x[4];
+            site_x(x, ix, xsites, gsw, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
 
             int xv[4];
             site_map ( xv, x, T_global, LX_global, LY_global, LZ_global );
@@ -458,8 +475,8 @@ unsigned const T_global, unsigned const LX_global, unsigned const LY_global, uns
     
 }
 
-__global__ void kernel_p21(double *pi, double *P234, int n_y, const int gsw[4], const int *gycoords, const double xunit[2],
-QED_kernel_temps kqed_t, unsigned const VOLUME, const int g_proc_coords[4], unsigned const T, unsigned const LX, unsigned const LY, unsigned const LZ, 
+__global__ void kernel_p21(double *pi, const int *xsites, double *P234, int n_y, const int gsw[4], const int *gycoords, const double xunit[2],
+QED_kernel_temps kqed_t, unsigned const n_x, const int g_proc_coords[4], unsigned const T, unsigned const LX, unsigned const LY, unsigned const LZ, 
 unsigned const T_global, unsigned const LX_global, unsigned const LY_global, unsigned const LZ_global){
     
     for ( int yi = blockIdx.x; yi < n_y; yi+=gridDim.x){
@@ -483,17 +500,14 @@ unsigned const T_global, unsigned const LX_global, unsigned const LY_global, uns
 
         double local_p2_1[64]={0};
 
-        for (int ix = threadIdx.x; ix<VOLUME; ix +=blockDim.x){
+        for (int ix = threadIdx.x; ix<n_x; ix +=blockDim.x){  // rows of pi
             const double pix[16] = {pi[ix*16 +0], pi[ix*16 +1], pi[ix*16 +2], pi[ix*16 +3],
                             pi[ix*16 +4], pi[ix*16 +5], pi[ix*16 +6], pi[ix*16 +7],
                             pi[ix*16 +8], pi[ix*16 +9], pi[ix*16 +10],pi[ix*16 +11],
                             pi[ix*16 +12],pi[ix*16 +13],pi[ix*16 +14],pi[ix*16 +15]};
 
-            int const x[4] = {
-            (ix / (static_cast<int>(LX) * static_cast<int>(LY) * static_cast<int>(LZ)) - gsw[0] + g_proc_coords[0] * static_cast<int>(T) + static_cast<int>(T_global)) % static_cast<int>(T_global),
-            (ix / (static_cast<int>(LY) * static_cast<int>(LZ)) % static_cast<int>(LX) - gsw[1] + g_proc_coords[1] * static_cast<int>(LX) + static_cast<int>(LX_global)) % static_cast<int>(LX_global),
-            ((ix / static_cast<int>(LZ)) % static_cast<int>(LY) - gsw[2]  + g_proc_coords[2] * static_cast<int>(LY) + static_cast<int>(LY_global)) % static_cast<int>(LY_global),
-            (ix % static_cast<int>(LZ) - gsw[3] + g_proc_coords[3] * static_cast<int>(LZ) + static_cast<int>(LZ_global)) % static_cast<int>(LZ_global)};
+            int x[4];
+            site_x(x, ix, xsites, gsw, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
 
             int xv[4];
             site_map ( xv, x, T_global, LX_global, LY_global, LZ_global );
@@ -545,8 +559,8 @@ unsigned const T_global, unsigned const LX_global, unsigned const LY_global, uns
 
 }
 
-__global__ void kernel_p3(double *pi, double *P234, int n_y, const int gsw[4], const int *gycoords, const double xunit[2],
-QED_kernel_temps kqed_t, unsigned const VOLUME, const int g_proc_coords[4], unsigned const T, unsigned const LX, unsigned const LY, unsigned const LZ, 
+__global__ void kernel_p3(double *pi, const int *xsites, double *P234, int n_y, const int gsw[4], const int *gycoords, const double xunit[2],
+QED_kernel_temps kqed_t, unsigned const n_x, const int g_proc_coords[4], unsigned const T, unsigned const LX, unsigned const LY, unsigned const LZ, 
 unsigned const T_global, unsigned const LX_global, unsigned const LY_global, unsigned const LZ_global){
     
     for ( int yi = blockIdx.x; yi < n_y; yi+=gridDim.x){
@@ -577,17 +591,14 @@ unsigned const T_global, unsigned const LX_global, unsigned const LY_global, uns
 
         double local_p3[64]={0};
 
-        for (int ix = threadIdx.x; ix<VOLUME; ix +=blockDim.x){
+        for (int ix = threadIdx.x; ix<n_x; ix +=blockDim.x){  // rows of pi
             const double pix[16] = {pi[ix*16 +0], pi[ix*16 +1], pi[ix*16 +2], pi[ix*16 +3],
                             pi[ix*16 +4], pi[ix*16 +5], pi[ix*16 +6], pi[ix*16 +7],
                             pi[ix*16 +8], pi[ix*16 +9], pi[ix*16 +10],pi[ix*16 +11],
                             pi[ix*16 +12],pi[ix*16 +13],pi[ix*16 +14],pi[ix*16 +15]};
 
-            int const x[4] = {
-            (ix / (static_cast<int>(LX) * static_cast<int>(LY) * static_cast<int>(LZ)) - gsw[0] + g_proc_coords[0] * static_cast<int>(T) + static_cast<int>(T_global)) % static_cast<int>(T_global),
-            (ix / (static_cast<int>(LY) * static_cast<int>(LZ)) % static_cast<int>(LX) - gsw[1] + g_proc_coords[1] * static_cast<int>(LX) + static_cast<int>(LX_global)) % static_cast<int>(LX_global),
-            ((ix / static_cast<int>(LZ)) % static_cast<int>(LY) - gsw[2]  + g_proc_coords[2] * static_cast<int>(LY) + static_cast<int>(LY_global)) % static_cast<int>(LY_global),
-            (ix % static_cast<int>(LZ) - gsw[3] + g_proc_coords[3] * static_cast<int>(LZ) + static_cast<int>(LZ_global)) % static_cast<int>(LZ_global)};
+            int x[4];
+            site_x(x, ix, xsites, gsw, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
 
             // wrapped (minimum image)
             int const x_mi_y[4] = {
@@ -643,8 +654,8 @@ unsigned const T_global, unsigned const LX_global, unsigned const LY_global, uns
     
 }
 
-__global__ void kernel_p4(double *pi, double *P234, int n_y, const int gsw[4], const int *gycoords, const double xunit[2],
-QED_kernel_temps kqed_t, unsigned const VOLUME, const int g_proc_coords[4], unsigned const T, unsigned const LX, unsigned const LY, unsigned const LZ, 
+__global__ void kernel_p4(double *pi, const int *xsites, double *P234, int n_y, const int gsw[4], const int *gycoords, const double xunit[2],
+QED_kernel_temps kqed_t, unsigned const n_x, const int g_proc_coords[4], unsigned const T, unsigned const LX, unsigned const LY, unsigned const LZ, 
 unsigned const T_global, unsigned const LX_global, unsigned const LY_global, unsigned const LZ_global){
 
     for ( int yi = blockIdx.x; yi < n_y; yi+=gridDim.x){
@@ -663,17 +674,14 @@ unsigned const T_global, unsigned const LX_global, unsigned const LY_global, uns
         double local_p40[64]={0};
         double local_p41[64]={0};
 
-        for (int ix = threadIdx.x; ix<VOLUME; ix +=blockDim.x){
+        for (int ix = threadIdx.x; ix<n_x; ix +=blockDim.x){  // rows of pi
             const double pix[16] = {pi[ix*16 +0], pi[ix*16 +1], pi[ix*16 +2], pi[ix*16 +3],
                             pi[ix*16 +4], pi[ix*16 +5], pi[ix*16 +6], pi[ix*16 +7],
                             pi[ix*16 +8], pi[ix*16 +9], pi[ix*16 +10],pi[ix*16 +11],
                             pi[ix*16 +12],pi[ix*16 +13],pi[ix*16 +14],pi[ix*16 +15]};
 
-            int const x[4] = {
-            (ix / (static_cast<int>(LX) * static_cast<int>(LY) * static_cast<int>(LZ)) - gsw[0] + g_proc_coords[0] * static_cast<int>(T) + static_cast<int>(T_global)) % static_cast<int>(T_global),
-            (ix / (static_cast<int>(LY) * static_cast<int>(LZ)) % static_cast<int>(LX) - gsw[1] + g_proc_coords[1] * static_cast<int>(LX) + static_cast<int>(LX_global)) % static_cast<int>(LX_global),
-            ((ix / static_cast<int>(LZ)) % static_cast<int>(LY) - gsw[2]  + g_proc_coords[2] * static_cast<int>(LY) + static_cast<int>(LY_global)) % static_cast<int>(LY_global),
-            (ix % static_cast<int>(LZ) - gsw[3] + g_proc_coords[3] * static_cast<int>(LZ) + static_cast<int>(LZ_global)) % static_cast<int>(LZ_global)};
+            int x[4];
+            site_x(x, ix, xsites, gsw, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
 
             int xv[4];
             site_map ( xv, x, T_global, LX_global, LY_global, LZ_global );
@@ -757,13 +765,26 @@ unsigned const T_global, unsigned const LX_global, unsigned const LY_global, uns
     
 }
 
-__host__ void compute_2p2_gpu(double *fwd_y, double *P1, double *P234, int iflavor, 
+__host__ void compute_pi_gpu(double *fwd_y, double *Pi_d, int iflavor, unsigned const VOLUME) {
+    dim3 gridPi(264);
+    dim3 blockPi(4, 4, 12);
+    kernel_pi<<<gridPi, blockPi>>>(fwd_y, Pi_d, iflavor, VOLUME);
+
+    cudaError_t err_pi = cudaGetLastError();
+    if (err_pi != cudaSuccess) {
+        printf("CUDA Error at Pi: %s\n", cudaGetErrorString(err_pi));
+    }
+    cudaDeviceSynchronize(); // Force check
+}
+
+__host__ void compute_2p2_gpu(double *Pi_d, double *pix_d, const int *xsites_d, unsigned const n_x,
+     double *P1, double *P234, int iflavor,
      int const gsw[4], const int *gycoords, int const n_y, const double xunit[2], 
      QED_kernel_temps kqed_t,  unsigned const VOLUME, int const g_proc_coords[4], MPI_Comm g_cart_grid,
      unsigned T, unsigned const LX, unsigned const LY, unsigned const LZ,
      unsigned const T_global, unsigned const LX_global, unsigned const LY_global, unsigned const LZ_global) {
     /* --- 1. SETUP & ALLOCATION --- */
-    double *Pi_d, *P1_d, *P234_d;
+    double *P1_d, *P234_d;
     int *gycoords_d;
     int const Lmax = get_max(T_global, LX_global, LY_global, LZ_global);
     
@@ -776,11 +797,9 @@ __host__ void compute_2p2_gpu(double *fwd_y, double *P1, double *P234, int iflav
     cudaStreamCreate(&stream_p1);
 
     // Allocation
-    size_t const size_pi = 4 * 4 * VOLUME;
     size_t const size_p234 = n_y * kernel_n * kernel_n_geom * 4 * 4 * 4;
     size_t const size_p1  = 4 * 4 * 4 * Lmax;
 
-    check(cudaMalloc((void **)&Pi_d, size_pi * sizeof(double)));
     check(cudaMalloc((void **)&P234_d, size_p234 * sizeof(double)));
     check(cudaMalloc((void **)&P1_d, size_p1 * sizeof(double)));
     check(cudaMalloc((void **)&gycoords_d, sizeof(int) * 4 * n_y));
@@ -789,28 +808,15 @@ __host__ void compute_2p2_gpu(double *fwd_y, double *P1, double *P234, int iflav
     check(cudaMemset(P234_d, 0, size_p234 * sizeof(double)));
     check(cudaMemcpy(gycoords_d, gycoords, sizeof(int) * 4 * n_y, cudaMemcpyHostToDevice));
 
-    /* --- 2. COMPUTE PI (Common Dependency) --- */
-    // We launch in the DEFAULT stream. This creates an implicit barrier.
-    // P234 and P1 streams will not start until this kernel finishes.
-    dim3 gridPi(264);
-    dim3 blockPi(4, 4, 12);
-    kernel_pi<<<gridPi, blockPi>>>(fwd_y, Pi_d, iflavor, VOLUME);
-    
-    cudaError_t err_pi = cudaGetLastError();
-    if (err_pi != cudaSuccess) {
-        printf("CUDA Error at Pi: %s\n", cudaGetErrorString(err_pi));
-    }
-    cudaDeviceSynchronize(); // Force check
-
-    /* --- 3. CONCURRENT KERNEL LAUNCH --- */
+    /* --- 2. CONCURRENT KERNEL LAUNCH (Pi_d and pix_d are ready: compute_pi_gpu syncs) --- */
 
     // --- Stream x4: P2_0, P2_1, P3, P4 (P4_0 and P4_1) ---
     dim3 gridP234(88, kernel_n);
     dim3 blockP234(256);
-    kernel_p20<<<gridP234, blockP234, 0, stream_p20>>>(Pi_d, P234_d, n_y, gsw, gycoords_d, xunit, kqed_t, VOLUME, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
-    kernel_p21<<<gridP234, blockP234, 0, stream_p21>>>(Pi_d, P234_d, n_y, gsw, gycoords_d, xunit, kqed_t, VOLUME, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
-    kernel_p3<<<gridP234, blockP234, 0, stream_p3>>>(Pi_d,P234_d,n_y,gsw ,gycoords_d,xunit,kqed_t,VOLUME,g_proc_coords,T,LX ,LY,LZ,T_global,LX_global ,LY_global,LZ_global);
-    kernel_p4<<<gridP234, blockP234, 0, stream_p4>>>(Pi_d,P234_d,n_y,gsw ,gycoords_d,xunit,kqed_t,VOLUME,g_proc_coords,T,LX ,LY,LZ,T_global,LX_global ,LY_global,LZ_global);
+    kernel_p20<<<gridP234, blockP234, 0, stream_p20>>>(pix_d, xsites_d, P234_d, n_y, gsw, gycoords_d, xunit, kqed_t, n_x, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
+    kernel_p21<<<gridP234, blockP234, 0, stream_p21>>>(pix_d, xsites_d, P234_d, n_y, gsw, gycoords_d, xunit, kqed_t, n_x, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
+    kernel_p3<<<gridP234, blockP234, 0, stream_p3>>>(pix_d, xsites_d, P234_d, n_y, gsw, gycoords_d, xunit, kqed_t, n_x, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
+    kernel_p4<<<gridP234, blockP234, 0, stream_p4>>>(pix_d, xsites_d, P234_d, n_y, gsw, gycoords_d, xunit, kqed_t, n_x, g_proc_coords, T, LX, LY, LZ, T_global, LX_global, LY_global, LZ_global);
     cudaMemcpyAsync(P234, P234_d, size_p234/kernel_n_geom * sizeof(double), cudaMemcpyDeviceToHost, stream_p20);
     cudaMemcpyAsync(P234 + size_p234/kernel_n_geom, P234_d + size_p234/kernel_n_geom, size_p234/kernel_n_geom * sizeof(double), cudaMemcpyDeviceToHost, stream_p21);
     cudaMemcpyAsync(P234 + 2*size_p234/kernel_n_geom, P234_d + 2*size_p234/kernel_n_geom, size_p234/kernel_n_geom * sizeof(double), cudaMemcpyDeviceToHost, stream_p3);    
@@ -823,7 +829,7 @@ __host__ void compute_2p2_gpu(double *fwd_y, double *P1, double *P234, int iflav
     cudaMemcpyAsync(P1, P1_d, size_p1 * sizeof(double), cudaMemcpyDeviceToHost, stream_p1);
 
 
-    /* --- 4. MPI REDUCTION --- */
+    /* --- 3. MPI REDUCTION --- */
     MPI_Request request[5];    
 
     cudaStreamSynchronize(stream_p20);
@@ -858,7 +864,6 @@ __host__ void compute_2p2_gpu(double *fwd_y, double *P1, double *P234, int iflav
 
     MPI_Waitall(5, request, MPI_STATUSES_IGNORE);
 
-    cudaFree(Pi_d);
     cudaFree(P234_d);
     cudaFree(P1_d);
     cudaFree(gycoords_d);

@@ -74,6 +74,16 @@ bool set_global(Input& in, const std::string& key, const std::string& value) {
     in.muon_mass = parse_positive(value, key, "MeV");
   } else if (key == "lattice_spacing") {
     in.lattice_spacing = parse_positive(value, key, "fm");
+  } else if (key == "sparse_4pt_sites") {
+    in.sparse_4pt_sites = trim(value);
+    if (in.sparse_4pt_sites.empty() || in.sparse_4pt_sites[0] != '/') {
+      throw std::runtime_error("sparse_4pt_sites must be an absolute path");
+    }
+  } else if (key == "sparse_2p2_sites") {
+    in.sparse_2p2_sites = trim(value);
+    if (in.sparse_2p2_sites.empty() || in.sparse_2p2_sites[0] != '/') {
+      throw std::runtime_error("sparse_2p2_sites must be an absolute path");
+    }
   } else {
     return false;
   }

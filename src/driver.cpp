@@ -16,7 +16,9 @@ namespace hlbl {
 
 namespace {
 
-// One chain, using `cache`, which must be empty. Appends the results to
+// One chain, using `cache`, which must be empty. With a 4pt list, `full` is
+// the solve target and the cache holds sparse blocks; otherwise null and the
+// cache entry is the solve target. Appends the results to
 // `results` (and the 2+2 results to `results_2p2` if not null) and returns
 // the chain's own statistics. `at_2p2`: the chain's solves followed by 2+2
 // (Plan2p2::at), position -> index into options.sources_2p2.
@@ -24,7 +26,8 @@ RunStats run_chain(int chain, int n_chains, const Schedule& schedule,
                    const Lattice& lattice, const RunOptions& options,
                    PropagatorProvider& provider, Contractor& contractor,
                    ResultWriter* writer, TimingLog* timing,
-                   PropagatorCache& cache, std::vector<PairResult>& results,
+                   PropagatorCache& cache, DeviceBuffer<double>* full,
+                   std::vector<PairResult>& results,
                    const std::map<Vec4, int>& at_2p2,
                    std::vector<Result2p2>* results_2p2) {
   int const n_windows = static_cast<int>(schedule.size());
@@ -58,8 +61,10 @@ RunStats run_chain(int chain, int n_chains, const Schedule& schedule,
   auto pieces_2p2 = [&](int window, const Vec4& site, const double* d_fwd,
                         const Source2p2& source) {
     double const t0 = MPI_Wtime();
-    Pieces2p2 pieces =
-        contractor.pieces_2p2(d_fwd, site, source.targets, options.xunit);
+    SiteList sites;  // the 2+2 list of this source
+    if (options.sites_2p2) sites = shift_list(*options.sites_2p2, site, lattice.global());
+    Pieces2p2 pieces = contractor.pieces_2p2(d_fwd, site, source.targets, options.xunit,
+                                             options.sites_2p2 ? &sites : nullptr);
     double const dt = MPI_Wtime() - t0;
     Result2p2 r;
     r.w = site;
@@ -80,20 +85,22 @@ RunStats run_chain(int chain, int n_chains, const Schedule& schedule,
   auto solve = [&](int window, const Vec4& position) {
     Vec4 const site = wrap(position);
     DeviceBuffer<double>& dest = cache.begin_insert(position);
+    DeviceBuffer<double>& target = full ? *full : dest;
     double const t0 = MPI_Wtime();
-    int const iterations = provider.compute(site, dest);
+    int const iterations = provider.compute(site, target);
     double const dt = MPI_Wtime() - t0;
     local_stats.positions_solved++;
     local_stats.iterations += iterations;
     local_stats.seconds_solve += dt;
     if (timing) timing->solve(chain, window, site, dt, iterations);
     progress(window, site, "inversion done");
-    // 2+2 before the block is stored: `dest` is the solve target (the cache
-    // entry, or the host cache's scratch block), so no staging copy
+    // 2+2 on the full block before it is stored (or sparsened): no staging
+    // copy
     auto const it = at_2p2.find(position);
     if (it != at_2p2.end()) {
-      pieces_2p2(window, site, dest.get(), options.sources_2p2[it->second]);
+      pieces_2p2(window, site, target.get(), options.sources_2p2[it->second]);
     }
+    if (full) contractor.sparsen(full->get(), dest.get());
     cache.end_insert(position);
   };
 
@@ -179,7 +186,9 @@ std::vector<PairResult> run_chains(const Lattice& lattice,
     throw std::runtime_error("run_chains: RunOptions::xunit (m_mu a) is not set");
   }
   // one cache for all chains: its pinned and device buffers are reused
-  PropagatorCache cache(options.residency, block_length(lattice));
+  PropagatorCache cache(options.residency, contractor.block_length());
+  DeviceBuffer<double> full;  // the solve target with a 4pt list
+  if (contractor.sparse_4pt()) full = DeviceBuffer<double>(block_length(lattice));
   // which solves are followed by 2+2: the first solve of each 2+2 source
   std::vector<Vec4> sources;
   for (const Source2p2& g : options.sources_2p2) sources.push_back(g.source);
@@ -191,7 +200,8 @@ std::vector<PairResult> run_chains(const Lattice& lattice,
   int const n_chains = static_cast<int>(chains.size());
   for (int c = 0; c < n_chains; ++c) {
     RunStats s = run_chain(c, n_chains, chains[c], lattice, options, provider,
-                           contractor, writer, timing, cache, results,
+                           contractor, writer, timing, cache,
+                           contractor.sparse_4pt() ? &full : nullptr, results,
                            plan.at[c], results_2p2);
     total.positions_solved += s.positions_solved;
     total.iterations += s.iterations;
@@ -228,9 +238,11 @@ std::size_t node_memory_available() {
 
 MemoryEstimate estimate_memory(const Lattice& lattice, int peak_positions,
                                PropagatorCache::Residency residency,
-                               int max_targets_2p2) {
+                               int max_targets_2p2, std::size_t rows_4pt,
+                               std::size_t sites_2p2) {
   MemoryEstimate e;
-  e.bytes_per_position = block_length(lattice) * sizeof(double);
+  std::size_t const full_block = block_length(lattice) * sizeof(double);
+  e.bytes_per_position = rows_4pt > 0 ? 2 * 12 * 24 * rows_4pt * sizeof(double) : full_block;
   e.peak_positions = peak_positions;
   if (max_targets_2p2 > 0) {
     // compute_2p2_gpu: Pi (16 doubles per site), P1 (64 Lmax), P234 (kGeom2p2
@@ -240,6 +252,15 @@ MemoryEstimate estimate_memory(const Lattice& lattice, int peak_positions,
     std::size_t const n = static_cast<std::size_t>(max_targets_2p2);
     e.bytes_2p2 = (16 * lattice.volume() + 64 * lmax + kGeom2p2 * 64 * n) * sizeof(double) +
                   4 * n * sizeof(int);
+    if (sites_2p2 > 0) {
+      // SparsePi: index, weight and Pi row of at most min(V_local, N) own
+      // sites (4 + 8 + 128 B), Pi row and coordinates of a section of
+      // ceil(N/P) sites (128 + 16 B)
+      std::size_t const ranks = static_cast<std::size_t>(lattice.procs()[0]) * lattice.procs()[1] *
+                                lattice.procs()[2] * lattice.procs()[3];
+      e.bytes_2p2 += 140 * std::min(lattice.volume(), sites_2p2) +
+                     144 * ((sites_2p2 + ranks - 1) / ranks);
+    }
   }
 
   std::size_t free_dev = 0, total_dev = 0;
@@ -262,6 +283,7 @@ MemoryEstimate estimate_memory(const Lattice& lattice, int peak_positions,
     e.host_needed = e.peak_positions * e.bytes_per_position;
   }
   e.device_needed += e.bytes_2p2;
+  if (rows_4pt > 0) e.device_needed += full_block;  // the solve target
   return e;
 }
 

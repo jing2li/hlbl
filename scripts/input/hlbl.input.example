@@ -5,8 +5,7 @@
 # vectors t,x,y,z. Every key is required unless marked optional.
 #
 # Check before submitting:
-#   python3.11 scripts/hlbl_mII_hypercube_schedule.py --in hlbl.input \
-#       --t-invert 40.6 --t-kernel-sum 2.8      # counts, overlaps, memory, cost; no GPU
+#   python3.11 scripts/hlbl_mII_hypercube_schedule.py --in hlbl.input   # counts, overlaps, memory, cost; no GPU
 #   srun hlbl_hypercube --in hlbl.input --dummy-run --tune   # on the job's resources
 
 # ---- geometry: must match invert.input (a run stops if it does not) -------
@@ -45,3 +44,17 @@ chain start=0,16,0,0   dir=1,1,1,1   stride=6
 #   {A,B} needs A with target B and B with target A (see the README).
 # 2p2 source=4,4,4,4 targets=(8,8,8,8),(0,0,0,0)
 # 2p2 source=8,8,8,8 targets=(4,4,4,4)
+
+# ---- 4pt list (optional) ----------------------------------------------------
+# The cached propagators keep only these sites, and the kernel sum runs over
+# them. The file holds distinct sites `t x y z`, any number of them (e.g. each
+# site kept with probability 1/32); the path is absolute.
+# scripts/mock_sparse_sites.py writes a random one for tests.
+# sparse_4pt_sites = /abs/path/sites_4pt.txt
+
+# ---- 2+2 list (optional) ----------------------------------------------------
+# P234 of every 2+2 source w is summed over w + d for the listed offsets d, each
+# times its weight (P1 stays full). The file holds lines `dt dx dy dz weight`,
+# any number of them, components in [-L, L), distinct mod L; the path is
+# absolute.
+# sparse_2p2_sites = /abs/path/sites_2p2.txt

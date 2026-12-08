@@ -21,6 +21,9 @@ struct RunOptions {
   double xunit = 0;      // m_mu a (hlbl::xunit()); required
   // the 2p2 lines of the input file; empty: no 2+2
   std::vector<Source2p2> sources_2p2;
+  // the 2+2 list: offsets from the source, shared by all 2+2 sources (the
+  // Contractor needs set_sparse_2p2 with its length); null: full P234
+  const SiteList* sites_2p2 = nullptr;
 };
 
 struct RunStats {
@@ -57,7 +60,9 @@ std::vector<PairResult> run_chains(const Lattice& lattice,
 //   device cache: peak positions on the GPU.
 //   host cache:   peak positions in pinned host memory, plus 3 blocks on the
 //                 GPU (solve target, two staging slots).
-// With 2+2, the device also holds the work buffers of compute_2p2_gpu.
+// With 2+2, the device also holds the work buffers of compute_2p2_gpu. With a
+// 4pt list, a position is a sparse block, and the device also holds one full
+// block as the solve target.
 struct MemoryEstimate {
   std::size_t bytes_per_position = 0;  // one position, on this rank
   int peak_positions = 0;
@@ -71,11 +76,14 @@ struct MemoryEstimate {
 
 // `peak_positions`: the largest cache peak of the chains (simulate(),
 // kInterleaved). `max_targets_2p2`: the most targets of a 2+2 source, 0
-// without 2+2. Collective. Call after the solver setup and
+// without 2+2. `rows_4pt`: the most sites of the 4pt list on any rank
+// (rows_per_rank()), 0 without a list. `sites_2p2`: the length of the 2+2
+// list (its Pi rows, SparsePi), 0 without. Collective. Call after the solver setup and
 // Contractor::reserve_kernel_memory(), so free device memory excludes QUDA's
 // multigrid and the kernels' stack. Used by --dummy-run only.
 MemoryEstimate estimate_memory(const Lattice& lattice, int peak_positions,
                                PropagatorCache::Residency residency,
-                               int max_targets_2p2 = 0);
+                               int max_targets_2p2 = 0, std::size_t rows_4pt = 0,
+                               std::size_t sites_2p2 = 0);
 
 }  // namespace hlbl

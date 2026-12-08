@@ -231,6 +231,8 @@ bad=(
   $'2p2 source=1,1,1,1 targets=(2,2,2,2)\n2p2 source=1,1,1,1 targets=(3,3,3,3)'
   $'lattice = 8,8,8,8\n2p2 source=8,0,0,0 targets=(1,1,1,1)'
   $'2p2 source=0,0,0,0 targets=(1,1,1,1),(1,1,1,-1)\nlattice = 8,8,8,8'
+  "sparse_4pt_sites = sites.txt"
+  "sparse_2p2_sites = offsets.txt"
 )
 for text in "${bad[@]}"; do
   printf '%s\n' "$text" > "$tmp/bad.input"

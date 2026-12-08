@@ -1,7 +1,8 @@
 // The schedule loop on random propagators (one GPU, no solver). Checks pair
 // count and cache peak against simulate(), device vs host cache, pairs and
 // 2+2 pieces against direct Contractor calls, 2+2 only at the first solve of
-// a site, two chains against independent runs, and the HDF5 files.
+// a site, two chains against independent runs, the HDF5 files, and a run with
+// a 4pt list (sparse cache) against masked full blocks.
 
 #include "hlbl/driver.hpp"
 
@@ -12,15 +13,19 @@
 #include <cmath>
 #include <cstdio>
 #include <map>
+#include <numeric>
+#include <random>
 #include <tuple>
 #include <vector>
 
 #include "check.hpp"
+#include "sparse_check.hpp"
 #include "hlbl/contract.hpp"
 #include "hlbl/lattice.hpp"
 #include "hlbl/physics.hpp"
 #include "hlbl/provider.hpp"
 #include "hlbl/schedule.hpp"
+#include "hlbl/sparse.hpp"
 
 using namespace hlbl;
 
@@ -86,6 +91,14 @@ std::vector<double> read_doubles(hid_t file, const char* name,
   H5Sclose(sp);
   H5Dclose(ds);
   return v;
+}
+
+// Zeroes every site of the device block d outside `list` (see masked()).
+void mask(DeviceBuffer<double>& d, const Lattice& lat, const SiteList& list) {
+  std::vector<double> h(d.size());
+  d.copy_to_host(h.data(), h.size());
+  h = masked(h, lat, list);
+  d.copy_from_host(h.data(), h.size());
 }
 
 void check_close(const std::vector<double>& a, const std::vector<double>& b) {
@@ -230,6 +243,72 @@ int main(int argc, char** argv) {
       auto direct = contractor.kernel_sum(d_x.get(), d_y.get(), r.x, r.yv,
                                           opt.xunit);
       for (int f = 0; f < 2; ++f) HLBL_CHECK(close(direct[f], r.kernel_sum[f]));
+    }
+  }
+
+  // ---- a 4pt list (1 in 4 sites): sparse cache, device and host. The 2+2
+  //      comes from the full blocks as before; the pairs are the full kernel
+  //      sums of masked blocks.
+  {
+    std::vector<int> sites(lat.volume());
+    std::iota(sites.begin(), sites.end(), 0);
+    std::shuffle(sites.begin(), sites.end(), std::mt19937(3));
+    sites.resize(lat.volume() / 4);
+    SiteList const list = make_site_list(sites, {}, lat.global(), "4pt list");
+    Contractor sparse(lat, kqed_t);
+    sparse.set_sparse_4pt(list);
+    for (auto residency : {PropagatorCache::Residency::kDevice,
+                           PropagatorCache::Residency::kHost}) {
+      RunOptions o = opt;
+      o.residency = residency;
+      RunStats s;
+      std::vector<Result2p2> rows_2p2;
+      auto rows = run_chains(lat, {schedule}, o, provider, sparse, nullptr, nullptr,
+                             &s, &rows_2p2);
+      HLBL_CHECK(rows.size() == dev.size() && s.cache_peak == expect.peak_cache);
+      check_same_2p2(dev_2p2, rows_2p2);
+      std::size_t const n = block_length(lat);
+      for (std::size_t i : {std::size_t{0}, rows.size() / 2, rows.size() - 1}) {
+        const PairResult& r = rows[i];
+        DeviceBuffer<double> d_x(n), d_y(n);
+        provider.compute(r.x, d_x);
+        provider.compute(r.y, d_y);
+        mask(d_x, lat, list);
+        mask(d_y, lat, list);
+        auto full = contractor.kernel_sum(d_x.get(), d_y.get(), r.x, r.yv, opt.xunit);
+        for (int f = 0; f < 2; ++f) HLBL_CHECK(close(r.kernel_sum[f], full[f]));
+      }
+    }
+  }
+
+  // ---- a 2+2 list: 1 in 4 offsets, weighted, shared by all sources. Each 2+2
+  //      row is that of its source's shifted list; P1 stays the full one.
+  {
+    std::vector<int> sites(lat.volume());
+    std::iota(sites.begin(), sites.end(), 0);
+    std::shuffle(sites.begin(), sites.end(), std::mt19937(4));
+    sites.resize(lat.volume() / 4);
+    std::vector<double> weight;
+    for (int s : sites) weight.push_back(1.0 + (s % 5) / 4.0);
+    SiteList const offsets = make_site_list(sites, weight, lat.global(), "2+2 offsets");
+    Contractor sparse(lat, kqed_t);
+    sparse.set_sparse_2p2(offsets.site.size());
+    RunOptions o = opt;
+    o.sites_2p2 = &offsets;
+    std::vector<Result2p2> rows_2p2;
+    auto rows = run_chains(lat, {schedule}, o, provider, sparse, nullptr, nullptr, nullptr,
+                           &rows_2p2);
+    check_same(dev, rows);  // the pairs do not change
+    HLBL_CHECK(rows_2p2.size() == dev_2p2.size());
+    for (std::size_t i = 0; i < rows_2p2.size(); ++i) {
+      const Result2p2& r = rows_2p2[i];
+      HLBL_CHECK(r.w == dev_2p2[i].w);
+      check_close(r.p1, dev_2p2[i].p1);
+      DeviceBuffer<double> d(block_length(lat));
+      provider.compute(r.w, d);
+      SiteList const at_w = shift_list(offsets, r.w, lat.global());
+      Pieces2p2 const direct = sparse.pieces_2p2(d.get(), r.w, r.y, opt.xunit, &at_w);
+      check_close(direct.p234, r.p234);
     }
   }
 

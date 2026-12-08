@@ -13,8 +13,9 @@ the other with one cache. It prints
   * with `2p2` lines: which solves are followed by 2+2 (the first solve of
     each 2+2 source, in run order), and warnings for solved sites that are no
     2+2 source and for 2+2 sources no chain solves,
-  * the number of solves, kernel sums and 2+2 sources, and node hours,
-  * the peak propagator cache and the memory per rank,
+  * the number of solves, kernel sums and 2+2 sources, and the run time and
+    node hours, for the file's process grid and per node count,
+  * the peak propagator cache and the memory per rank, per node count,
   * a PRECHECK block: warnings and errors (a cache that does not fit on the
     file's process grid). Exit status 1 on errors.
 
@@ -31,35 +32,57 @@ Memory model (per rank, GiB)
     host:  cache (cache = host only) + solver host memory
 
   cache         peak positions x 4608 B (2 flavours x 12 x 24 doubles) x local
-                sites
-  solver        QUDA's peak device memory, measured at 4-64 nodes
-                (QUDA_DEV_GIB); other node counts print "no data". --solver-gb
-                replaces it.
+                sites. With a 4pt list (sparse_4pt_sites) a cached position
+                keeps only the list's sites, so the rank with the most of them
+                sets the cache, and one full position per rank is the solve
+                target.
+  solver        QUDA's peak device memory, measured at 1-64 nodes
+                (SOLVER_MEASURED); other local volumes print "no data".
+                --solver-gb replaces it.
   kernel stack  the largest stack per thread of the kernels a run launches
                 (--kernel-stack-bytes, with 2p2 lines also
                 --kernel-stack-bytes-2p2) x --gpu-sms x --gpu-threads-per-sm:
                 the CUDA driver reserves it for every thread slot
   reserve       --reserve-gb: CUDA context, cuBLAS, MPI buffers. 0 by default.
-  2+2 buffers   with 2p2 lines: Pi (16 doubles per local site, not sparsened),
-                P1 and P234 of the largest target list
-  solver host   --solver-host-gb: host memory beside the cache, the MaxRSS of
-                `hlbl_hypercube --dummy-run` with cache = device. 15 GiB by
-                default.
+  2+2 buffers   with 2p2 lines: Pi (16 doubles per local site), P1 and P234 of
+                the largest target list; with 2+2 lists (sites=) also their Pi
+                rows, spread evenly over the ranks
+  solver host   host memory beside the cache: time_invert's MaxRSS, measured
+                at 1-64 nodes (SOLVER_MEASURED), 15 GiB at other local volumes.
+                --solver-host-gb replaces it.
 
---sparsen F keeps every cached propagator on the same fixed V/F sites (the
-kernel sum's x and z), so the cache shrinks by F. Time the kernel sum with the
-same F.
+With sparse_4pt_sites in the input file, the list is read and checked, and the
+memory tables give the fewest and most list sites per rank for each process
+grid. Without one, --sparsen F assumes V/F sites spread evenly.
+
+Run-time model (per config, serial wall time)
+    setup + propagators x invert-y + pairs x pair + 2+2 sources x 2+2
+
+  setup, invert-y  time_invert at the same local volume (SOLVER_MEASURED, 1-64
+                   nodes): the first solve (MG setup) and 24 solves
+  pair             kernel sum of one pair, both flavours, at the 4pt list sites
+                   per rank: one curve over the sparse runs at 1-16 nodes and
+                   F = 16-1024 (SPARSE_4PT_S). Without a list a rank's sites are
+                   its local volume; with --sparsen F, V/F sites.
+  2+2              one source with 16 targets at the same local volume
+                   (SPARSE_2P2_S, 1-16 nodes), at the 2+2 list entries per rank
+                   (without a list, the local volume)
+
+  Log-log interpolation between measured points; outside them "no data".
+  --t-setup, --t-invert, --t-kernel-sum (per flavour: half a pair) and --t-2p2
+  replace the model on the file's process grid; the table per node count uses
+  the model only.
 
 Usage (Python >= 3.8; the login node's python3 is 3.6)
     python3.11 hlbl_mII_hypercube_schedule.py --in hlbl.input
     python3.11 hlbl_mII_hypercube_schedule.py --in hlbl.input --show-pairs 1
+    python3.11 hlbl_mII_hypercube_schedule.py --in hlbl.input --configs 100
     python3.11 hlbl_mII_hypercube_schedule.py --in hlbl.input \\
-        --t-invert 40.6 --t-kernel-sum 2.8 --t-setup 275 --configs 100
-    python3.11 hlbl_mII_hypercube_schedule.py --in hlbl.input \\
-        --t-invert 40.6 --t-kernel-sum 2.8 --t-2p2 52 --t-setup 275
+        --t-kernel-sum 2.8 --t-2p2 52        # times outside the measurements
 """
 
 import argparse
+import array
 import itertools
 import math
 import re
@@ -76,24 +99,57 @@ GB = 1024.0 ** 3
 HBARC_MEV_FM = 197.3269804  # as in include/hlbl/physics.hpp
 MODES = ("serial", "interleaved")
 
-# QUDA's peak device allocation per rank (GiB) with the production multigrid
-# solver on cB211a.072.64 (128x64^3), 4 ranks per node, rank 0 high-water mark
-# ("Device memory used" in ~/cvc_timing/cB/strong-invert/n*/out.*):
-# (local sites, GiB) at 4, 8, 16, 32, 64 nodes.
-QUDA_DEV_GIB = ((2097152, 22.07), (1048576, 11.38), (524288, 5.89), (262144, 3.04),
-                (131072, 1.56))
+# time_invert with the production multigrid solver on cB211a.072.64 (128x64^3),
+# 4 ranks per node (~/cvc_timing/cB/strong-invert: memory.txt, overview.txt), per
+# local volume: QUDA's peak device allocation per rank (rank 0, "Device memory
+# used") and the host memory per rank (sacct MaxRSS) in GiB; the medians of
+# invert-y (24 solves of one position) and of solver-setup (the first solve) in s.
+# 1 and 2 nodes: QUDA of 2026-11-26, verbose MG, empty tune cache; others October.
+SOLVER_MEASURED = {   # local sites: (device GiB, host GiB, invert-y s, setup s)
+    8388608: (82.84, 72.85, 101.86, 952.7),   # 1 node
+    4194304: (42.78, 41.74, 61.18, 595.4),    # 2 nodes
+    2097152: (22.07, 24.61, 40.82, 259.1),    # 4
+    1048576: (11.38, 14.33, 30.33, 246.4),    # 8
+    524288: (5.89, 8.48, 26.44, 237.3),       # 16
+    262144: (3.04, 5.03, 26.06, 249.5),       # 32
+    131072: (1.56, 3.40, 24.47, 199.3),       # 64
+}
+
+# hlbl_hypercube with random fields on 128x64^3, 4 ranks per node, grids 2,2,1,1,
+# 2,2,2,1, 2,2,2,2, 4,2,2,2, 4,4,2,2 (~/cvc_timing/sparsen/scaling.txt): medians
+# in s of one pair (kernel sum, both flavours) and of one 2+2 source with 16
+# targets, per node count, with lists of 1 site in F: a 4pt list of
+# SPARSE_4PT_SITES sites and a 2+2 list of V/F offsets.
+SPARSE_VOLUME = 128 * 64 ** 3
+SPARSE_RANKS_PER_NODE = 4
+SPARSE_F = (16, 32, 64, 128, 256, 512, 1024)
+SPARSE_4PT_SITES = (2099098, 1049814, 524937, 261991, 131078, 65662, 32730)
+SPARSE_4PT_S = {
+    1: (2.1637, 1.0020, 0.4595, 0.2202, 0.1186, 0.0847, 0.0395),
+    2: (1.0048, 0.4670, 0.2244, 0.1202, 0.0856, 0.0413, 0.0355),
+    4: (0.4784, 0.2243, 0.1217, 0.0866, 0.0412, 0.0359, 0.0336),
+    8: (0.2300, 0.1204, 0.0871, 0.0412, 0.0359, 0.0339, 0.0333),
+    16: (0.1202, 0.0882, 0.0417, 0.0361, 0.0342, 0.0335, 0.0332),
+}
+SPARSE_2P2_S = {
+    1: (11.3530, 5.7369, 3.3249, 1.8930, 1.2770, 0.9424, 0.8015),
+    2: (5.7452, 3.0212, 1.6666, 0.9690, 0.6523, 0.5254, 0.4618),
+    4: (2.9633, 1.5801, 0.8746, 0.5288, 0.3547, 0.3416, 0.2718),
+    8: (1.5062, 0.8293, 0.4795, 0.3237, 0.2386, 0.2013, 0.1861),
+    16: (0.7788, 0.4398, 0.2638, 0.2100, 0.1660, 0.1416, 0.0965),
+}
 
 GPU_MEM_GB = 95.6         # nvidia-smi memory.total of a GH200: 97871 MiB
 
 # Kernel stack (see "Memory model"): STACK of ker_4pt_contraction and of
 # the largest of kernel_p20/p21/p3/p4 (2+2) in `cuobjdump --dump-resource-usage
-# build/hlbl_hypercube` (build of b677727; 41280 for ker_4pt_contraction
+# build/hlbl_hypercube` (build of sparse_2p2; 27112 at b677727, 41280
 # before), and a GH200's SMs and threads per SM.
-KERNEL_STACK_BYTES = 27112
+KERNEL_STACK_BYTES = 27096
 KERNEL_STACK_BYTES_2P2 = 17448
 GPU_SMS = 132
 GPU_THREADS_PER_SM = 2048
-SOLVER_HOST_GB = 15.0     # host memory beside the cache, per rank (README)
+SOLVER_HOST_GB = 15.0     # host beside the cache per rank, where not measured
 
 
 # =====================================================================
@@ -254,6 +310,11 @@ class Input:
     out: str = None
     muon_mass: float = None        # MeV
     lattice_spacing: float = None  # fm
+    # optional, absolute paths (README_sparse.md): the 4pt list (cached
+    # propagators keep only its sites) and the 2+2 list (offsets from the
+    # source, shared by all 2p2 lines)
+    sparse_4pt_sites: str = None
+    sparse_2p2_sites: str = None
 
 
 class InputError(ValueError):
@@ -419,6 +480,14 @@ def _set_global(inp, key, value):
         inp.lattice = parse_vec4(v)
     elif key == "procs":
         inp.procs = parse_vec4(v)
+    elif key == "sparse_4pt_sites":
+        if not v.startswith("/"):
+            raise ValueError("sparse_4pt_sites must be an absolute path")
+        inp.sparse_4pt_sites = v
+    elif key == "sparse_2p2_sites":
+        if not v.startswith("/"):
+            raise ValueError("sparse_2p2_sites must be an absolute path")
+        inp.sparse_2p2_sites = v
     else:
         raise ValueError(f"unknown option '{key}'")
 
@@ -740,6 +809,52 @@ def print_orientations(pairs):
         print(f"  {str(g):<20} {counts[g]}")
 
 
+def read_site_list(path, lattice):
+    """The 4pt list of a file ("t x y z" per line, blanks or commas, '#'
+    comments), as four arrays (t, x, y, z). Checks it like hlbl_hypercube:
+    sites on the lattice, distinct, at least one. Raises ValueError
+    ("path:line: ...")."""
+    T, X, Y, Z = lattice
+    seen = bytearray(T * X * Y * Z)
+    coords = tuple(array.array("h") for _ in range(4))
+    with open(path) as f:
+        for number, line in enumerate(f, 1):
+            words = line.split("#", 1)[0].replace(",", " ").split()
+            if not words:
+                continue
+            if len(words) != 4:
+                raise ValueError(f"{path}:{number}: expected 't x y z'")
+            try:
+                t, x, y, z = (int(w) for w in words)
+            except ValueError:
+                raise ValueError(f"{path}:{number}: not an integer") from None
+            if not (0 <= t < T and 0 <= x < X and 0 <= y < Y and 0 <= z < Z):
+                raise ValueError(f"{path}:{number}: site ({t},{x},{y},{z}) outside the lattice")
+            i = ((t * X + x) * Y + y) * Z + z
+            if seen[i]:
+                raise ValueError(f"{path}:{number}: site ({t},{x},{y},{z}) listed twice")
+            seen[i] = 1
+            for c, v in zip(coords, (t, x, y, z)):
+                c.append(v)
+    if not coords[0]:
+        raise ValueError(f"{path}: no sites")
+    return coords
+
+
+def count_entries(path):
+    """Entries of a site file: its lines without blanks and '#' comments."""
+    with open(path) as f:
+        return sum(1 for line in f if line.split("#", 1)[0].strip())
+
+
+def sites_per_rank(coords, lattice, grid):
+    """(fewest, most) sites of the list `coords` (read_site_list) on a rank of
+    the process grid `grid`."""
+    owners = [[c // (L // P) for c in range(L)] for L, P in zip(lattice, grid)]
+    count = Counter(zip(*(map(o.__getitem__, c) for o, c in zip(owners, coords))))
+    return (min(count.values()) if len(count) == math.prod(grid) else 0), max(count.values())
+
+
 def find_process_grid(lattice, ranks, local_multiple):
     """An MPI grid (PT,PX,PY,PZ) with product `ranks` such that every local extent
     is a multiple of local_multiple = (T, X/Y/Z). Among the valid grids, the one
@@ -761,12 +876,54 @@ def find_process_grid(lattice, ranks, local_multiple):
     return None if best is None else best[1]
 
 
-def quda_dev_gb(local_sites, points=QUDA_DEV_GIB):
+def solver_measured(local_sites, column):
+    """time_invert's measurement at exactly this local volume (column of
+    SOLVER_MEASURED: 0 device GiB, 1 host GiB, 2 invert-y s, 3 setup s), or
+    None."""
+    row = SOLVER_MEASURED.get(local_sites)
+    return None if row is None else row[column]
+
+
+def quda_dev_gb(local_sites):
     """Measured QUDA peak device allocation per rank [GiB] at exactly this local
     volume, or None if there is no measurement."""
-    for sites, gib in points:
-        if sites == local_sites:
-            return gib
+    return solver_measured(local_sites, 0)
+
+
+def loglog(x, points):
+    """y at x, linear in log-log between neighbouring (x, y) points sorted by x;
+    None outside the points (no data)."""
+    if not points or not points[0][0] <= x <= points[-1][0]:
+        return None
+    for (x0, y0), (x1, y1) in zip(points, points[1:]):
+        if x <= x1:
+            if x1 == x0:
+                return y0
+            return y0 * (y1 / y0) ** (math.log(x / x0) / math.log(x1 / x0))
+    return points[-1][1]
+
+
+# (4pt list sites per rank, s per pair) of every sparse run: the pair time
+# depends only on the sites per rank, whatever the node count
+PAIR_POINTS = sorted((sites / (SPARSE_RANKS_PER_NODE * nodes), t)
+                     for nodes, row in SPARSE_4PT_S.items()
+                     for sites, t in zip(SPARSE_4PT_SITES, row))
+
+
+def pair_seconds(sites_per_rank):
+    """Measured time of one pair (kernel sum, both flavours) at this many 4pt
+    list sites per rank, interpolated; None outside the measurements."""
+    return loglog(sites_per_rank, PAIR_POINTS)
+
+
+def seconds_2p2(local_sites, entries_per_rank):
+    """Measured time of one 2+2 source (16 targets) at exactly this local volume
+    and this many 2+2 list entries per rank, interpolated; None outside the
+    measurements."""
+    for nodes, row in SPARSE_2P2_S.items():
+        if SPARSE_VOLUME // (SPARSE_RANKS_PER_NODE * nodes) == local_sites:
+            points = sorted((local_sites / f, t) for f, t in zip(SPARSE_F, row))
+            return loglog(entries_per_rank, points)
     return None
 
 
@@ -774,39 +931,66 @@ def memory_report(stats_by_mode, lattice, procs, precision, sparsen,
                   gpu_mem_gb, host_mem_gb, gpus_per_node, cache_limit,
                   nodes_scan, local_multiple, solver_gb=None, reserve_gb=0.0,
                   stack=(KERNEL_STACK_BYTES, GPU_SMS, GPU_THREADS_PER_SM),
-                  solver_host_gb=SOLVER_HOST_GB, cache_mode="device",
-                  stack_2p2=None, max_targets_2p2=0):
+                  solver_host_gb=None, cache_mode="device",
+                  stack_2p2=None, max_targets_2p2=0, sites_4pt=None, sites_2p2=0):
     """Prints the memory tables. Returns the need and the budget per rank, in
     bytes, of the run on `procs` with `cache_mode` (interleaved order), or None
-    if QUDA was not measured at that local volume. stack_2p2: stack per
-    thread of the 2+2 kernels, None without 2p2 lines; max_targets_2p2: the
-    largest target list."""
+    if QUDA was not measured at that local volume; and the interleaved fit per
+    node count of the table (None: no data). stack_2p2: stack per thread of the
+    2+2 kernels, None without 2p2 lines; max_targets_2p2: the largest target
+    list; sites_4pt: the 4pt list (read_site_list) or None; sites_2p2: the
+    entries of the 2+2 list, 0 without; solver_host_gb: None for the measured
+    host memory."""
     volume = math.prod(lattice)
     bytes_complex = 16 if precision == "double" else 8
-    kept_sites = volume / sparsen
+    kept_sites = volume / sparsen if sites_4pt is None else len(sites_4pt[0])
+    site_bytes = N_FLAVORS * N_SPIN_COLOR * N_SPIN_COLOR * bytes_complex  # one site of a position
     per_flavor = N_SPIN_COLOR * N_SPIN_COLOR * bytes_complex * kept_sites
     per_position = N_FLAVORS * per_flavor
+
+    def rank_sites(grid, ranks):
+        """(fewest, most) sites of a cached position on a rank."""
+        if sites_4pt is None or grid is None:
+            return kept_sites / ranks, kept_sites / ranks
+        return sites_per_rank(sites_4pt, lattice, grid)
+
+    def solve_target(ranks):
+        """A sparse cache needs one full position per rank as the solve target."""
+        return site_bytes * volume / ranks if kept_sites < volume else 0.0
     # the driver reserves the largest stack of the kernels launched
     stack_bytes = stack[0] if stack_2p2 is None else max(stack[0], stack_2p2)
     stack_gb = stack_bytes * stack[1] * stack[2] / GB
-    host_rest = solver_host_gb * GB
     lmax = max(lattice)
+
+    def host_rest(ranks):
+        """Host memory beside the cache per rank, bytes: --solver-host-gb, else
+        time_invert's at this local volume, else SOLVER_HOST_GB."""
+        if solver_host_gb is not None:
+            return solver_host_gb * GB
+        measured = solver_measured(volume // ranks, 1)
+        return (SOLVER_HOST_GB if measured is None else measured) * GB
 
     def buffers_2p2(ranks):
         """compute_2p2_gpu's device buffers per rank, bytes: Pi (16 doubles per
-        local site, not sparsened), P1, P234 and the targets. 0 without 2+2."""
+        local site), P1, P234 and the targets; with 2+2 lists also SparsePi
+        (140 B per own listed site, at most min(V_local, N), and 144 B per
+        site of a section of ceil(N/P)). 0 without 2+2."""
         if not max_targets_2p2:
             return 0.0
         n = max_targets_2p2
-        return (16 * volume / ranks + 64 * lmax + 5 * 64 * n) * 8 + 16 * n
+        b = (16 * volume / ranks + 64 * lmax + 5 * 64 * n) * 8 + 16 * n
+        if sites_2p2:
+            b += 140 * min(volume // ranks, sites_2p2) + 144 * -(-sites_2p2 // ranks)
+        return b
 
-    def fit(cache, block, res):
+    def fit(cache, block, res, host):
         """GPU: cache + res on the device. host: cache in pinned host memory
-        beside the solver's, the device holds res and three blocks (two staging
-        slots and a solve target). -: neither."""
-        if cache + res <= gpu_mem_gb * GB and host_rest <= host_mem_gb * GB:
+        beside the solver's (host), the device holds res and three blocks (two
+        staging slots and the solve target, or with a sparse cache the block the
+        solve target is sparsened into). -: neither."""
+        if cache + res <= gpu_mem_gb * GB and host <= host_mem_gb * GB:
             return "GPU"
-        if block * 3 + res <= gpu_mem_gb * GB and cache + host_rest <= host_mem_gb * GB:
+        if block * 3 + res <= gpu_mem_gb * GB and cache + host <= host_mem_gb * GB:
             return "host"
         return "-"
 
@@ -815,13 +999,19 @@ def memory_report(stats_by_mode, lattice, procs, precision, sparsen,
           + (" + 2+2 buffers)" if max_targets_2p2 else ")"))
     print("=" * 78)
     print(f"lattice {tuple(lattice)} = {volume:,} sites, {precision} precision")
-    if sparsen > 1:
+    if sites_4pt is not None:
+        print(f"4pt list: {kept_sites:,} sites (1 in {volume / kept_sites:.1f}); a cached position "
+              f"keeps only these, so the rank with the most of them sets the cache")
+    elif sparsen > 1:
         print(f"sparsened: 1 site in {sparsen:g} kept -> {kept_sites:,.0f} sites per propagator")
+    if kept_sites < volume:
+        print(f"solve target: one full position per rank ({site_bytes} B x local sites) "
+              f"beside the cache")
     print(f"one flavor propagator  12x12 x {bytes_complex} B x sites = {per_flavor / GB:10.2f} GB")
     print(f"one source position    x {N_FLAVORS} flavors            = {per_position / GB:10.2f} GB")
     print(f"budget per rank: {gpu_mem_gb:g} GB GPU, {host_mem_gb:g} GB host")
     if solver_gb is None:
-        print("solver: QUDA peak measured with time_invert (4/8/16/32/64 nodes, 128x64^3)")
+        print("solver: QUDA peak measured with time_invert (1-64 nodes, 128x64^3)")
     else:
         print(f"solver: {solver_gb:g} GB (--solver-gb)")
     if stack_2p2 is None:
@@ -841,11 +1031,15 @@ def memory_report(stats_by_mode, lattice, procs, precision, sparsen,
     if reserve_gb:
         print(f"plus {reserve_gb:g} GB flat reserve (--reserve-gb)")
     if max_targets_2p2:
-        print(f"2+2 buffers: Pi 128 B x local sites (not sparsened), P1 and P234 of "
-              f"{max_targets_2p2} targets = {buffers_2p2(math.prod(procs)) / GB:.2f} GB "
+        lists = f", the Pi rows of the 2+2 list ({sites_2p2:,} sites)" if sites_2p2 else ""
+        print(f"2+2 buffers: Pi 128 B x local sites, P1 and P234 of {max_targets_2p2} "
+              f"targets{lists} = {buffers_2p2(math.prod(procs)) / GB:.2f} GB "
               f"per rank on procs {tuple(procs)}")
-    print(f"host beside the cache: {solver_host_gb:g} GB per rank (--solver-host-gb; the "
-          f"MaxRSS of a --dummy-run with cache = device)")
+    if solver_host_gb is None:
+        print(f"host beside the cache: time_invert's MaxRSS per rank, measured at 1-64 nodes; "
+              f"{SOLVER_HOST_GB:g} GB elsewhere (--solver-host-gb)")
+    else:
+        print(f"host beside the cache: {solver_host_gb:g} GB per rank (--solver-host-gb)")
     print()
     print(f"  {'mode':<12} {'positions':>9} {'flavor-props':>12} {'total GB':>10} {'<= limit':>8}")
     for mode, st in stats_by_mode.items():
@@ -863,10 +1057,13 @@ def memory_report(stats_by_mode, lattice, procs, precision, sparsen,
     print(f"  grid: local extents multiples of T {local_multiple[0]}, "
           f"X/Y/Z {local_multiple[1]} (--local-multiple)")
     header = f"  {'nodes':>5} {'ranks':>5}  {'grid':<10} {'solver':>7}"
+    if sites_4pt is not None:
+        header += f"  {'sites/rank min':>14} {'max':>9}"
     for mode in stats_by_mode:
         header += f"  {mode:>9}: {'cache':>6} {'total':>6} {'fits':>4}"
     print(header)
     rows = sorted(set(nodes_scan) | {math.prod(procs) // gpus_per_node})
+    fits = {}
     for nodes in rows:
         ranks = nodes * gpus_per_node
         grid = find_process_grid(lattice, ranks, local_multiple)
@@ -874,43 +1071,72 @@ def memory_report(stats_by_mode, lattice, procs, precision, sparsen,
         grid_s = "none" if grid is None else "x".join(map(str, grid))
         if solver is None:
             print(f"  {nodes:>5} {ranks:>5}  {grid_s:<10} {'no data':>7}")
+            fits[nodes] = None
             continue
-        res_b = (solver + stack_gb + reserve_gb) * GB + buffers_2p2(ranks)
+        res_b = (solver + stack_gb + reserve_gb) * GB + buffers_2p2(ranks) + solve_target(ranks)
         line = f"  {nodes:>5} {ranks:>5}  {grid_s:<10} {solver:>7.2f}"
-        for st in stats_by_mode.values():
-            cache = st.peak_cache * per_position / ranks
+        fewest, most = rank_sites(grid, ranks)
+        if sites_4pt is not None:
+            line += f"  {fewest:>14,.0f} {most:>9,.0f}"
+        block = site_bytes * most  # the cached position of the rank with the most sites
+        for mode, st in stats_by_mode.items():
+            cache = st.peak_cache * block
             # no process grid -> the solver cannot run there, whatever the memory says
-            verdict = "-" if grid is None else fit(cache, per_position / ranks, res_b)
+            verdict = "-" if grid is None else fit(cache, block, res_b, host_rest(ranks))
+            if mode == "interleaved":
+                fits[nodes] = verdict
             line += f"  {'':>9}  {cache / GB:>6.1f} {(cache + res_b) / GB:>6.1f} {verdict:>4}"
         print(line)
     print("  'none': no process grid of that size fits the lattice and the MG blocking.")
     print("  'no data': QUDA was not measured at this local volume.")
+    if sites_4pt is not None:
+        print("  cache, total and fits: the rank with the most sites of the 4pt list.")
 
     # the run on `procs`, for the PRECHECK block
     ranks = math.prod(procs)
     solver = solver_gb if solver_gb is not None else quda_dev_gb(volume // ranks)
     if solver is None:
-        return None
-    cache = stats_by_mode["interleaved"].peak_cache * per_position / ranks
-    res = (solver + stack_gb + reserve_gb) * GB + buffers_2p2(ranks)
+        return None, fits
+    fewest, most = rank_sites(procs, ranks)
+    block = site_bytes * most
+    peak = stats_by_mode["interleaved"].peak_cache
+    cache = peak * block
+    if sites_4pt is not None:
+        print(f"\n  4pt list on procs {tuple(procs)}: {fewest:,} to {most:,} sites per rank, "
+              f"cache {peak * site_bytes * fewest / GB:.2f} to {cache / GB:.2f} GB per rank "
+              f"({peak} positions)")
+    res = (solver + stack_gb + reserve_gb) * GB + buffers_2p2(ranks) + solve_target(ranks)
     return {
         "ranks": ranks,
-        "gpu_need": (cache if cache_mode == "device" else 3 * per_position / ranks) + res,
+        "gpu_need": (cache if cache_mode == "device" else 3 * block) + res,
         "gpu_have": gpu_mem_gb * GB,
-        "host_need": (cache if cache_mode == "host" else 0) + host_rest,
+        "host_need": (cache if cache_mode == "host" else 0) + host_rest(ranks),
         "host_have": host_mem_gb * GB,
-    }
+    }, fits
 
 
-def cost_report(stats, n_chains, configs, procs, gpus_per_node,
-                t_invert, t_kernel_sum, t_setup, n_2p2=0, n_targets_2p2=0, t_2p2=None):
+def cost_report(stats, n_chains, configs, lattice, procs, gpus_per_node, fits,
+                kept_sites, entries_2p2, t_invert, t_kernel_sum, t_setup,
+                n_2p2=0, n_targets_2p2=0, t_2p2=None):
     """`stats`: the totals of the input file's `n_chains` chains. n_2p2: the
-    2+2 sources computed (plan_2p2), with n_targets_2p2 targets in all."""
+    2+2 sources computed (plan_2p2), with n_targets_2p2 targets in all.
+    kept_sites: the sites of a cached position (the 4pt list; V/F with
+    --sparsen F); entries_2p2: the 2+2 list's entries (V without one). The t_*
+    arguments replace the measured model on `procs` (None: the model); fits:
+    the interleaved fit per node count, from memory_report."""
+    volume = math.prod(lattice)
     ranks = math.prod(procs)
     nodes = ranks / gpus_per_node
     n_prop = stats.n_propagators
     n_ks = stats.n_kernel_sums
     twop = f", {n_2p2} 2+2 sources ({n_targets_2p2} targets)" if n_2p2 else ""
+
+    def model(r):
+        """Measured (setup, invert-y, pair, 2+2) seconds on r ranks; None: no data."""
+        local = volume // r
+        t_two = seconds_2p2(local, entries_2p2 / r) if n_2p2 else 0.0
+        return (solver_measured(local, 3), solver_measured(local, 2),
+                pair_seconds(kept_sites / r), t_two)
 
     print("\n" + "=" * 78)
     print("CALL COUNTS AND NODE HOURS")
@@ -921,26 +1147,58 @@ def cost_report(stats, n_chains, configs, procs, gpus_per_node,
           f"{n_ks * configs} kernel-sum calls"
           + (f", {n_2p2 * configs} 2+2 sources" if n_2p2 else ""))
 
-    formula = "t_setup + N_prop*t_invert + N_ks*t_kernel_sum" + (" + N_2p2*t_2p2" if n_2p2 else "")
-    if t_invert is None or t_kernel_sum is None or (n_2p2 and t_2p2 is None):
-        need = "--t-invert and --t-kernel-sum" + (" and --t-2p2" if n_2p2 else "")
-        print(f"\n(pass {need} for node hours)")
-        print(f"node_hours = nodes * configs * ({formula}) / 3600")
-        return
+    m_setup, m_invert, m_pair, m_2p2 = model(ranks)
+    if t_setup is None:
+        t_setup = m_setup
+    if t_invert is None:
+        t_invert = m_invert
+    if t_kernel_sum is None and m_pair is not None:
+        t_kernel_sum = m_pair / 2
+    if t_2p2 is None and n_2p2:
+        t_2p2 = m_2p2
 
-    t_inv = n_prop * t_invert
-    t_ks = n_ks * t_kernel_sum
-    t_two = n_2p2 * t_2p2 if n_2p2 else 0.0
-    t_cfg = t_setup + t_inv + t_ks + t_two
-    print(f"\nper config on {nodes:g} nodes (serial wall time):")
-    print(f"  setup         {t_setup:>12.0f} s")
-    print(f"  inversions    {t_inv:>12.0f} s   ({n_prop} x {t_invert:g} s)")
-    print(f"  kernel sums   {t_ks:>12.0f} s   ({n_ks} x {t_kernel_sum:g} s)")
+    formula = "t_setup + N_prop*t_invert + N_ks*t_kernel_sum" + (" + N_2p2*t_2p2" if n_2p2 else "")
+    missing = [opt for opt, t in (("--t-setup", t_setup), ("--t-invert", t_invert),
+                                  ("--t-kernel-sum", t_kernel_sum),
+                                  ("--t-2p2", t_2p2 if n_2p2 else 0.0)) if t is None]
+    if missing:
+        print(f"\nno data at {nodes:g} nodes: pass {' and '.join(missing)} for node hours")
+        print(f"node_hours = nodes * configs * ({formula}) / 3600")
+    else:
+        t_inv = n_prop * t_invert
+        t_ks = n_ks * t_kernel_sum
+        t_two = n_2p2 * t_2p2 if n_2p2 else 0.0
+        t_cfg = t_setup + t_inv + t_ks + t_two
+        print(f"\nper config on {nodes:g} nodes (serial wall time):")
+        print(f"  setup         {t_setup:>12.0f} s")
+        print(f"  inversions    {t_inv:>12.0f} s   ({n_prop} x {t_invert:g} s)")
+        print(f"  kernel sums   {t_ks:>12.0f} s   ({n_ks} x {t_kernel_sum:g} s)")
+        if n_2p2:
+            print(f"  2+2           {t_two:>12.0f} s   ({n_2p2} x {t_2p2:g} s)")
+        print(f"  total         {t_cfg:>12.0f} s = {t_cfg / 3600:.2f} h "
+              f"-> {nodes * t_cfg / 3600:.1f} node-h")
+        print(f"all {configs} configs: {configs * nodes * t_cfg / 3600:,.0f} node-h")
+
+    def cell(v, width, digits):
+        return f"{'no data':>{width}}" if v is None else f"{v:>{width}.{digits}f}"
+
+    print(f"\nper node count, measured model (the --t-* options apply to {nodes:g} nodes "
+          f"above only); times in s, fits as in the memory table (interleaved):")
+    header = f"  {'nodes':>5} {'ranks':>5} {'setup':>8} {'invert-y':>9} {'pair':>8}"
     if n_2p2:
-        print(f"  2+2           {t_two:>12.0f} s   ({n_2p2} x {t_2p2:g} s)")
-    print(f"  total         {t_cfg:>12.0f} s = {t_cfg / 3600:.2f} h "
-          f"-> {nodes * t_cfg / 3600:.1f} node-h")
-    print(f"all {configs} configs: {configs * nodes * t_cfg / 3600:,.0f} node-h")
+        header += f" {'2+2':>8}"
+    print(header + f" {'h/config':>9} {'node-h':>8} {'fits':>7}")
+    for n in sorted(fits):
+        r = n * gpus_per_node
+        times = model(r)
+        t = None if None in times else (times[0] + n_prop * times[1]
+                                        + stats.n_pairs * times[2] + n_2p2 * times[3])
+        line = f"  {n:>5} {r:>5} {cell(times[0], 8, 1)} {cell(times[1], 9, 2)} {cell(times[2], 8, 4)}"
+        if n_2p2:
+            line += f" {cell(times[3], 8, 4)}"
+        line += (f" {cell(None if t is None else t / 3600, 9, 2)}"
+                 f" {cell(None if t is None else n * t / 3600, 8, 2)} {fits[n] or 'no data':>7}")
+        print(line)
 
 
 # =====================================================================
@@ -972,16 +1230,17 @@ def main():
     g.add_argument("--cache-limit", type=int, default=64,
                    help="max source positions the cache may hold")
     g.add_argument("--sparsen", type=float, default=1.0,
-                   help="keep 1 site in this many in every cached propagator (e.g. 64)")
-    g.add_argument("--nodes-scan", type=int, nargs="*", default=[8, 16, 32, 64],
-                   help="node counts for the GB-per-rank table")
+                   help="keep 1 site in this many in every cached propagator (e.g. 64), "
+                        "spread evenly; for inputs without sparse_4pt_sites")
+    g.add_argument("--nodes-scan", type=int, nargs="*", default=[1, 2, 4, 8, 16, 32, 64],
+                   help="node counts for the memory and cost tables")
     g.add_argument("--local-multiple", type=int, nargs=2, default=[32, 16], metavar=("T", "XYZ"),
                    help="local extents must be multiples of these (production MG blocking); "
                         "1 1 to disable")
 
     g = p.add_argument_group("solver memory beside the cache (per rank, see 'Memory model')")
     g.add_argument("--solver-gb", type=float, default=None,
-                   help="QUDA's peak allocation per rank; default: measured values per node count")
+                   help="QUDA's peak allocation per rank; default: measured at 1-64 nodes")
     g.add_argument("--kernel-stack-bytes", type=int, default=KERNEL_STACK_BYTES,
                    help="stack per thread of the 4-point kernel, reserved for every thread "
                         "slot of the GPU: the STACK column of ker_4pt_contraction in "
@@ -991,21 +1250,22 @@ def main():
                         "column of kernel_p20/p21/p3/p4; the larger of the two stacks counts")
     g.add_argument("--reserve-gb", type=float, default=0.0,
                    help="flat extra per rank (CUDA context, cuBLAS and MPI buffers)")
-    g.add_argument("--solver-host-gb", type=float, default=SOLVER_HOST_GB,
-                   help="host memory per rank beside the cache: the sacct MaxRSS of "
-                        "`hlbl_hypercube --dummy-run` with cache = device")
+    g.add_argument("--solver-host-gb", type=float, default=None,
+                   help="host memory per rank beside the cache; default: time_invert's "
+                        "MaxRSS, measured at 1-64 nodes (15 GiB elsewhere)")
 
-    g = p.add_argument_group("cost (seconds, from time_hlbl on the same process grid)")
+    g = p.add_argument_group("cost (seconds; default: the measurements, see 'Run-time model'; "
+                             "for the file's process grid)")
     g.add_argument("--t-invert", type=float, default=None,
                    help="per source position, all flavors (the invert-y timer)")
     g.add_argument("--t-kernel-sum", type=float, default=None,
-                   help="per kernel-sum call, one flavor (kernel-sum + dzu-dzsu); "
-                        "measure it with the same sparsening")
+                   help="per kernel-sum call, one flavor (kernel-sum + dzu-dzsu: half a "
+                        "pair); measure it with the same sparsening")
     g.add_argument("--t-2p2", type=float, default=None,
                    help="per 2+2 source with all its targets, flavour 0 (the 2+2-total "
                         "region of time_2p2, or the 2+2 line of --dummy-run); measure it "
                         "with the largest target list of the run")
-    g.add_argument("--t-setup", type=float, default=0.0,
+    g.add_argument("--t-setup", type=float, default=None,
                    help="per config, paid once however many chains run (gauge read, MG setup)")
     g.add_argument("--configs", type=int, default=1)
 
@@ -1024,6 +1284,20 @@ def main():
     multi = len(chains) > 1
     if any(L % P for L, P in zip(lattice, procs)):
         p.error(f"procs {procs} does not divide lattice {lattice}")
+    sites_4pt = None
+    if inp.sparse_4pt_sites:
+        if args.sparsen != 1.0:
+            p.error("--sparsen goes without sparse_4pt_sites in the input file")
+        try:
+            sites_4pt = read_site_list(inp.sparse_4pt_sites, lattice)
+        except (OSError, ValueError) as e:
+            p.error(str(e))
+    sites_2p2 = 0
+    if inp.sparse_2p2_sites:
+        try:
+            sites_2p2 = count_entries(inp.sparse_2p2_sites)
+        except OSError as e:
+            p.error(str(e))
 
     # ---- what the PRECHECK block at the end lists
     xunit = inp.muon_mass / HBARC_MEV_FM * inp.lattice_spacing
@@ -1130,13 +1404,14 @@ def main():
         print(f"  total: {len(chains)} chains, {chosen.n_propagators} propagators, "
               f"{chosen.n_pairs} pairs, cache peak {chosen.peak_cache} (the largest of the chains)")
 
-    chosen = memory_report(
+    chosen, fits = memory_report(
         stats_by_mode, lattice, procs, args.precision, args.sparsen,
         args.gpu_mem_gb, args.host_mem_gb, args.gpus_per_node, args.cache_limit,
         args.nodes_scan, tuple(args.local_multiple), args.solver_gb, args.reserve_gb,
         (args.kernel_stack_bytes, args.gpu_sms, args.gpu_threads_per_sm),
         args.solver_host_gb, cache_mode,
-        args.kernel_stack_bytes_2p2 if inp.sources_2p2 else None, max_targets_2p2)
+        args.kernel_stack_bytes_2p2 if inp.sources_2p2 else None, max_targets_2p2, sites_4pt,
+        sites_2p2)
     where = (f"{math.prod(procs) / args.gpus_per_node:g} nodes ({math.prod(procs)} ranks), "
              f"cache = {cache_mode}")
     if chosen is None:
@@ -1150,7 +1425,10 @@ def main():
             checks.append(line)
         else:
             errors.append(line + ": does not fit")
-    cost_report(reference, len(chains), args.configs, procs, args.gpus_per_node,
+    volume = math.prod(lattice)
+    kept_sites = volume / args.sparsen if sites_4pt is None else len(sites_4pt[0])
+    cost_report(reference, len(chains), args.configs, lattice, procs, args.gpus_per_node,
+                fits, kept_sites, sites_2p2 or volume,
                 args.t_invert, args.t_kernel_sum, args.t_setup,
                 n_2p2, n_targets_2p2, args.t_2p2)
 

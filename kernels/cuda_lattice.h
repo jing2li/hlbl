@@ -46,15 +46,19 @@ struct Pair {
 void cu_spinor_field_eq_gamma_ti_spinor_field(
     double* out, int mu, const double* in, size_t len);
 void cu_g5_phi(double* out, size_t len);
+/* The 4-point sums run over the n_rows rows of the propagator blocks. Full
+ * blocks: sites = nullptr, n_rows = local volume. Sparse blocks (n_rows rows
+ * in place of the local volume): sites holds the global (t,x,y,z) of each
+ * row. n_rows = 0 launches nothing. */
 void cu_dzu_dzsu(
     double* d_dzu, double* d_dzsu, const double* fwd_src, const double* fwd_y,
     int iflavor, Coord proc_coords, Coord gsx,
-    Geom global_geom, Geom local_geom);
+    Geom global_geom, Geom local_geom, const int* sites, size_t n_rows);
 void cu_4pt_contraction(
     double* d_kernel_sum, const double* d_g_dzu, const double* d_g_dzsu,
     const double* fwd_src, const double* fwd_y, int iflavor, Coord proc_coords,
     Coord gsx, Pair xunit, Coord yv, QED_kernel_temps kqed_t,
-    Geom global_geom, Geom local_geom);
+    Geom global_geom, Geom local_geom, const int* sites, size_t n_rows);
 void cu_2p2_pieces(
     double* d_P1, double* d_P23x, const double* fwd_y, int iflavor,
     Coord proc_coords, Coord gsw, int n_y, Coord* d_gycoords, Pair xunit,
