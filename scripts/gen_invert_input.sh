@@ -7,8 +7,8 @@
 #
 # Checks that every process count divides its extent and that every local
 # extent is a multiple of 2 * prod(MGBlockSizes) (else the multigrid aborts
-# with "Blocking error"). The multigrid fits a local volume of at most
-# 64x32x32x32 per GPU (16 GPUs for 128x64^3).
+# with "Blocking error"). For 128x64^3 an hlbl run needs at least 2 nodes
+# (local 64x32x32x64 per GPU).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 

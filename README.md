@@ -264,7 +264,7 @@ The cache holds at most 16, for every direction. 128×64³ on 8 nodes (32 GPUs,
 | per rank | formula | size |
 |---|---|---|
 | one position | 4608 B × local sites | 4.5 GiB |
-| host (`cache = host`) | 16 × 4.5 GiB + solver process (≈ 15 GiB) | ≈ 87 GiB |
+| host (`cache = host`) | 16 × 4.5 GiB + solver process (≈ 9 GiB) | ≈ 81 GiB |
 | device (`cache = host`) | QUDA 11.4 + kernel stack 6.8 + 3 × 4.5 | ≈ 32 GiB |
 
 Measured before `b677727` (kernel stack then 10.4 GiB): 83 GiB host (Slurm
@@ -282,12 +282,14 @@ local site (0.13 GiB at 32⁴), and P1, P234. With a 2+2 list it also holds that
 list's Π rows: 140 B per own listed site (at most the local volume) and 144 B
 per site of an even share. The Python script tabulates memory
 per node count from these numbers, with QUDA's device memory and the solver's
-host memory measured by `time_invert` at 1–64 nodes (82.8 and 72.9 GiB per rank
-at 1 node; `--kernel-stack-bytes`, `--kernel-stack-bytes-2p2`, `--solver-gb`,
-`--solver-host-gb`, ...). With
+host memory measured by `time_invert` at 1–64 nodes. From the host memory it
+subtracts what only cvc allocates there, its clover term and a phased gauge
+field (5472 B per local site); at 2 nodes that gives 24.9 GiB per rank against
+28.0 measured for hlbl (`--kernel-stack-bytes`, `--kernel-stack-bytes-2p2`,
+`--solver-gb`, `--solver-host-gb`, ...). With
 `sparse_4pt_sites` it reads the list. For each process grid it prints the
 fewest and the most list sites per rank, and judges the fit by the rank with
-the most (`--sparsen F` assumes V/F sites spread evenly).
+the most.
 
 ### Run time
 
@@ -380,8 +382,9 @@ production job.
   four GPUs and tmLQCD/QUDA picks one by node-local rank. A reordered list can
   make ranks share GPUs (about 2× slower); one GPU per rank fails in QUDA
   ("Too few GPUs available").
-- **Local volume.** The multigrid in `invert.input.in` fits a local volume of
-  at most 64×32×32×32, so use at least 16 GPUs for 128×64³.
+- **Local volume.** For 128×64³ the smallest run is 2 nodes (8 GPUs, local
+  64×32×32×64; 74.5 GiB peak per GPU with a sparse 4pt list). On 1 node the
+  multigrid alone fits, but not beside the full solve target.
 - **check_pair** on 4 nodes:
 
   ```bash

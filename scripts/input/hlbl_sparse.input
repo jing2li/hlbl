@@ -10,7 +10,7 @@
 
 # ---- geometry: must match invert.input (a run stops if it does not) -------
 lattice = 128,64,64,64
-procs   = 4,2,2,2
+procs   = 2,2,2,1
 
 # ---- physics --------------------------------------------------------------
 muon_mass       = 105.6583745   # MeV
@@ -49,7 +49,6 @@ chain start=0,16,0,0   dir=1,1,1,1   stride=6
 # The cached propagators keep only these sites, and the kernel sum runs over
 # them. The file holds distinct sites `t x y z`, any number of them (e.g. each
 # site kept with probability 1/32); the path is absolute.
-# scripts/mock_sparse_sites.py writes a random one for tests.
 # sparse_4pt_sites = /abs/path/sites_4pt.txt
 
 # ---- 2+2 list (optional) ----------------------------------------------------

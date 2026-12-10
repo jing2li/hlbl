@@ -48,14 +48,12 @@ for c, ch in enumerate(chains):
     if len(chains) > 1:
         print(f'chain {c} of {len(chains)}')
     print(f'direction={vec(ch.direction)} stride={ch.stride} origin={vec(ch.start)} steps={n} windows={n + 1}')
-    for mode in hs.MODES:
-        s = hs.run(steps, lattice, mode)
-        print(f'mode={mode} n_propagators={s.n_propagators} n_solves={s.n_solves} '
-              f'n_pairs={s.n_pairs} n_kernel_sums={s.n_kernel_sums} peak_cache={s.peak_cache}')
-        if mode == 'interleaved':
-            for k in keys:
-                total[k] += getattr(s, k)
-            peak = max(peak, s.peak_cache)
+    s = hs.run(steps, lattice)
+    print(f'mode=interleaved n_propagators={s.n_propagators} n_solves={s.n_solves} '
+          f'n_pairs={s.n_pairs} n_kernel_sums={s.n_kernel_sums} peak_cache={s.peak_cache}')
+    for k in keys:
+        total[k] += getattr(s, k)
+    peak = max(peak, s.peak_cache)
     if 0 <= window < len(steps):
         def rel(p):
             return tuple((x - o) // ch.stride for x, o in zip(p, ch.start))
@@ -92,7 +90,7 @@ if inp.sources_2p2:
 compare() {  # FILE WINDOW LABEL
   local py cpp
   py="$(py_dump "$1" "$2")"
-  cpp="$("$BIN" "$1" "$2")"
+  cpp="$("$BIN" "$1" "$2" | grep -v '^mode=serial ')"   # the Python reference has no serial mode
   if [ "$py" = "$cpp" ]; then
     echo "PASS  $3"
   else
